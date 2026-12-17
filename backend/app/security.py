@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import secrets
+import string
 from datetime import UTC, datetime, timedelta
 
 from .config import get_settings
@@ -9,6 +10,15 @@ from .config import get_settings
 
 def normalize_login(value: str) -> str:
     return value.strip().casefold()
+
+
+def generate_temporary_password() -> str:
+    groups = (string.ascii_lowercase, string.ascii_uppercase, string.digits, "!@#$%*-_")
+    alphabet = "".join(groups)
+    while True:
+        password = "".join(secrets.choice(alphabet) for _ in range(16))
+        if all(any(character in group for character in password) for group in groups):
+            return password
 
 
 def hash_password(password: str) -> str:

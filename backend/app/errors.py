@@ -22,8 +22,10 @@ def install_error_handlers(app: FastAPI) -> None:
         return JSONResponse(status_code=exc.status_code, content={"error": error})
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+    async def validation_error_handler(_: Request, _exc: RequestValidationError) -> JSONResponse:
+        # Validation details can include submitted values, dynamic keys, and exception context.
         return JSONResponse(
             status_code=422,
-            content={"error": {"code": "validation_error", "message": "Request validation failed", "details": exc.errors()}},
+            headers={"Cache-Control": "no-store"},
+            content={"error": {"code": "validation_error", "message": "Request validation failed"}},
         )

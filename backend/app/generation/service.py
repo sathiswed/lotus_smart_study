@@ -3,7 +3,8 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
+from ..errors import APIError
 
 from .contracts import (
     Difficulty,
@@ -15,6 +16,7 @@ from .provider import LLMProvider, ProviderError
 from .repository import QuestionDraft, SqlGenerationRepository
 from .retrieval import ExactScopeRetriever
 from .settings import GenerationSettings
+from .usage import generate_metered, validation_failed, validation_succeeded
 from .validation import (
     GenerationValidationError,
     reject_blocking_flags,
@@ -49,6 +51,7 @@ class GenerationService:
     settings: GenerationSettings
 
     async def claim_batch(self, batch_id: UUID, teacher_id: UUID) -> bool:
+        await self.repository.require_active_teacher(teacher_id)
         batch = await self.repository.get_batch(batch_id, teacher_id)
         if batch.status == "completed":
             return False
@@ -98,6 +101,7 @@ class GenerationService:
         if batch.status != "generating":
             raise ValueError(f"Claimed batch has invalid status {batch.status}")
         try:
+            await self.repository.require_active_teacher(teacher_id)
             excerpts = await self.retriever.retrieve(batch.scope)
             prior = await self.repository.recent_question_texts(batch)
             specs = _expand_specs(batch.counts.model_dump(), batch.marks.model_dump(), batch.difficulty, batch.style)
@@ -107,7 +111,7 @@ class GenerationService:
                 excerpts=excerpts,
                 avoid_questions=prior,
             )
-            drafts = await self._generate_validated(request)
+            drafts = await self._generate_validated(request, teacher_id, batch.id)
             return await self.repository.save_batch_questions(batch, drafts)
         except Exception as exc:
             await self.repository.fail_batch(batch.id, _safe_failure_reason(exc))
@@ -128,6 +132,7 @@ class GenerationService:
         # Hold a row lock through replacement generation. This is intentionally
         # conservative for the small pilot and prevents duplicate replacements.
         original = await self.repository.get_question(question_id, teacher_id, lock=True)
+        await self.repository.require_active_teacher(teacher_id)
         if original.status not in {"draft", "rejected"}:
             raise ValueError("Only a Draft or Rejected question can be regenerated")
         if await self.repository.has_replacement(original.id):
@@ -149,16 +154,18 @@ class GenerationService:
             avoid_questions=prior,
             regeneration_source=original.text,
         )
-        drafts = await self._generate_validated(request)
+        drafts = await self._generate_validated(request, teacher_id, batch.id)
         return await self.repository.replace_question(batch, original, drafts[0])
 
-    async def _generate_validated(self, request: ProviderRequest) -> list[QuestionDraft]:
+    async def _generate_validated(self, request: ProviderRequest, teacher_id: UUID, batch_id: UUID) -> list[QuestionDraft]:
+        operation_id = uuid4()
         last_validation_error: GenerationValidationError | None = None
         last_provider_error: ProviderError | None = None
         total_attempts = self.settings.retry_count + 1
         for attempt_index in range(1, total_attempts + 1):
+            await self.repository.require_active_teacher(teacher_id)
             try:
-                generated = await self.provider.generate(request)
+                generated, usage_id = await generate_metered(self.provider, request, teacher_id, batch_id, operation_id, attempt_index)
             except ProviderError as exc:
                 last_provider_error = exc
                 logger.warning(
@@ -174,6 +181,7 @@ class GenerationService:
                 continue
             batch_flags = validate_batch_shape(generated.questions, request.specs)
             if batch_flags:
+                await validation_failed(usage_id)
                 last_validation_error = GenerationValidationError(batch_flags)
                 _log_validation_failure(
                     attempt_index, total_attempts, last_validation_error.flags
@@ -222,8 +230,10 @@ class GenerationService:
                     )
                 )
             if not blocking:
+                await validation_succeeded(usage_id)
                 return drafts
             last_validation_error = GenerationValidationError(blocking)
+            await validation_failed(usage_id)
             _log_validation_failure(
                 attempt_index, total_attempts, last_validation_error.flags
             )
@@ -262,6 +272,8 @@ def calculate_total_marks(counts: dict[str, int], marks: dict[str, int] | None =
 
 
 def _safe_failure_reason(exc: Exception) -> str:
+    if isinstance(exc, APIError) and exc.code == "teacher_inactive":
+        return "Generation stopped because the teacher account is inactive."
     if isinstance(exc, GenerationValidationError):
         return f"Generated output failed validation: {', '.join(exc.flags)}"
     return f"Generation failed: {type(exc).__name__}"

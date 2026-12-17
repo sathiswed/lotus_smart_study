@@ -74,7 +74,8 @@ def _service(db: DB) -> GenerationService:
 @router.post("/generation-batches", status_code=201)
 async def create_generation_batch(payload: CreateGenerationBatch, db: DB, user: Teacher):
     retriever = ExactScopeRetriever(db)
-    chapter = await db.get(Chapter, payload.chapter_id)
+    # Serialize scope checks with admin changes to the chapter index and topics.
+    chapter = await db.get(Chapter, payload.chapter_id, with_for_update={"read": True})
     if chapter is None:
         raise APIError(422, "invalid_curriculum_scope", "Chapter not found")
     textbook_id = payload.textbook_id or chapter.textbook_id

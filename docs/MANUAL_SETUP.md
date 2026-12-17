@@ -74,6 +74,123 @@ Migration `0007_student_school_fields`, implemented in
 columns only. Existing student records require no backfill and all login and
 academic-history identifiers remain unchanged.
 
+### LSS-01 migration and roster review
+
+Take a database backup and use the backend environment configured for the
+intended database. From `backend/`, check `alembic current` and use
+`alembic upgrade 0008_multi_teacher_foundation`. This revision follows
+`0007_student_school_fields` and uses PostgreSQL 12+ transactional enum
+addition. The new database enum label is `SUPER_ADMIN`; it becomes usable
+after commit. The migration creates zero Super Admin accounts.
+
+Run the read-only query below against the database before or immediately after
+the migration to identify students requiring review. It returns only IDs and
+relationship evidence. Use the same data snapshot for review and migration if
+assignments may be changing.
+
+```sql
+WITH evidence AS (
+    SELECT t.teacher_id, a.student_id
+    FROM test_assignments AS a JOIN tests AS t ON t.id = a.test_id
+    UNION
+    SELECT t.teacher_id, a.student_id
+    FROM attempts AS a JOIN tests AS t ON t.id = a.test_id
+), valid_pairs AS (
+    SELECT e.teacher_id, e.student_id
+    FROM evidence AS e
+    JOIN users AS teacher ON teacher.id = e.teacher_id AND teacher.role = 'TEACHER'
+    JOIN users AS student ON student.id = e.student_id AND student.role = 'STUDENT'
+)
+SELECT s.id AS student_id,
+       CASE WHEN count(p.teacher_id) = 0 THEN 'unassigned'
+            ELSE 'ambiguous' END AS review_reason,
+       count(p.teacher_id) AS teacher_count,
+       coalesce(array_agg(p.teacher_id ORDER BY p.teacher_id)
+                FILTER (WHERE p.teacher_id IS NOT NULL), ARRAY[]::uuid[]) AS teacher_ids
+FROM users AS s
+LEFT JOIN valid_pairs AS p ON p.student_id = s.id
+WHERE s.role = 'STUDENT'
+GROUP BY s.id
+HAVING count(p.teacher_id) <> 1
+ORDER BY review_reason, s.id;
+```
+
+One evidenced teacher produces an active roster row. Multiple evidenced
+teachers produce one pending row per pair, which requires review before
+activation. Zero evidenced teachers produce no row. Provenance records whether
+the evidence came from an assignment, an attempt, or both. `linked_at` records
+when the link row was created. Existing rows are preserved if the backfill SQL
+is rerun. These statuses describe roster data only and confer no new
+permissions in this release. Verify the revision with `alembic current` after
+the upgrade.
+
+### LSS-02 Super Admin provisioning
+
+After revision `0008_multi_teacher_foundation` has committed, open an
+interactive terminal in `backend/` with the intended database environment
+configured and run:
+
+```shell
+python -m scripts.create_super_admin
+```
+
+Enter the name and email when prompted. Set and confirm a unique password
+of 16–256 characters at the hidden prompts. The account is created active.
+Sign in on the standard login page to reach `/admin`. A teacher or student
+opening `/admin` is redirected to their own landing page. The
+`GET /api/v1/admin/me` endpoint returns 401 for missing or invalid sessions
+and 403 for signed-in teachers and students.
+
+### LSS-03 single-teacher ownership migration
+
+Back up the database and pause application writes during roster reconciliation
+and the upgrade. From `backend/`, run `alembic current` and, if needed, bring the
+database to `0008_multi_teacher_foundation` first.
+
+Run this read-only report before applying `0009`. It includes every student
+and shows active, pending, and inactive links without personal details.
+
+```sql
+SELECT s.id AS student_id,
+       CASE
+           WHEN count(r.teacher_id) = 0 THEN 'unassigned'
+           WHEN count(r.teacher_id) > 1 THEN 'ambiguous'
+           ELSE max(r.status)
+       END AS review_status,
+       coalesce(jsonb_agg(
+           jsonb_build_object('teacher_id', r.teacher_id, 'status', r.status,
+                              'linked_at', r.linked_at, 'provenance', r.provenance)
+           ORDER BY r.teacher_id
+       ) FILTER (WHERE r.teacher_id IS NOT NULL), '[]'::jsonb) AS roster_links
+FROM users AS s
+LEFT JOIN teacher_students AS r ON r.student_id = s.id
+WHERE s.role = 'STUDENT'
+GROUP BY s.id
+ORDER BY review_status, s.id;
+```
+
+1. For each ambiguous student, export the original roster rows and record the
+   reviewed decision. In an operator transaction, retain only the explicitly
+   approved pair, or leave the student unassigned if no owner is confirmed.
+   Remove only the specifically reviewed obsolete rows from `teacher_students`.
+   Do not change tests, assignments, attempts, results, or users. A retained
+   pending or inactive link remains inaccessible to teachers until confirmed.
+2. Apply `alembic upgrade 0009_single_teacher_ownership` and verify with
+   `alembic current`. The migration refuses all duplicate roster rows,
+   including conflicts involving pending or inactive links, and never picks a
+   winner. Unassigned students and single pending/inactive links can remain
+   unresolved without blocking the upgrade.
+3. Use the Super Admin ownership endpoint to assign an unassigned student,
+   confirm a retained link, or transfer ownership. An existing link requires
+   its current teacher UUID in `expected_teacher_id`; send null when there is
+   no link. Document the decision in `reason` without including secrets.
+
+After transfer, unfinished work under the previous teacher is archived in
+student history. Students retain their own submitted attempts and published
+results. Former teachers lose roster and student academic access. The new
+teacher cannot evaluate tests owned by the previous teacher. Previously issued
+signed image URLs remain usable until expiry.
+
 Before applying `0004`, check for duplicate non-null student emails and resolve
 them deliberately if this query returns rows:
 
@@ -87,11 +204,40 @@ HAVING count(*) > 1;
 
 The legacy ingestion command still seeds the approved existing Class 8 Term
 1/Term 2 catalog and numbered topics, then extracts those PDFs into exact-book
-source chunks. It is unchanged. For additional content, use Teacher -> Manage
-Textbooks: select the exact curriculum and term, upload one or more PDFs,
+source chunks. It is unchanged. For additional content, open **Textbooks** in
+the Super Admin workspace, select the exact curriculum and term, upload one or more PDFs,
 review the chapter candidates extracted from the PDF text, correct their page
 ranges if needed, and choose **Approve and index**. Do not manually mark a book
 Ready without indexed content.
+
+Previously issued textbook upload URLs remain valid until their signed expiry.
+Allow that window to expire before processing prior uploads, or revoke the
+signing credentials if immediate invalidation is required. If file removal
+leaves a storage cleanup warning, reconcile the private object in storage.
+
+### Public teacher registration
+
+With the LSS-01 and LSS-03 schema in place, set
+`TEACHER_REGISTRATION_ENABLED=true` in the backend environment and restart
+the backend to open `/register/teacher`. The default is closed. The signup
+subject list uses configured curriculum subjects, so at least one is needed.
+No registration-specific migration is required.
+
+`TEACHER_REGISTRATION_MAX_ATTEMPTS` defaults to 5 and
+`TEACHER_REGISTRATION_WINDOW_SECONDS` defaults to 900. Attempts are counted
+per server-resolved client IP across workers. Behind a proxy, configure the
+ASGI server to trust forwarded IPs only from the controlled proxy. Without
+that configuration, users may share the proxy's attempt budget. Account
+creation activates immediately and does not verify control of the email.
+
+### Super Admin dashboard verification
+
+Open `/admin` with a Super Admin session. Confirm account totals stay the
+same when the date filter changes. Compare one selected day against user
+creation, attempt submission and result publication timestamps in
+Asia/Kolkata. Try a one-day custom range and an empty date range, and
+confirm the Textbooks link opens the existing manager. A teacher or student
+session must receive 403 from `GET /api/v1/admin/dashboard`.
 
 ## 4. Private image storage
 
@@ -143,15 +289,15 @@ Verify in order:
    failed logins reach the configured account throttle without exposing a
    plaintext identifier in `login_throttles`.
 2. Teacher can create a student in a configured Class 8-12 curriculum with a unique email, and the normalized
-   email is the login ID. Confirm the one-time temporary password is lowercase
-   first name plus `123A#`.
+   email is the login ID. Confirm the one-time temporary password is random
+   and contains 16 characters.
 3. A new/reset student can authenticate but is redirected to Change Password;
    curriculum, tests, uploads, and results reject access until a 10-256
    character password with lowercase, uppercase, number, symbol, and no
    whitespace is accepted.
 4. A successful student password change invalidates other sessions and keeps
    one rotated session for the caller. Teacher reset again invalidates all
-   sessions, displays the deterministic temporary password once, and restores
+   sessions, displays a fresh random temporary password once, and restores
    the mandatory-change state.
 5. Changing a student's email changes the login ID, rejects a duplicate email,
    invalidates old sessions, and preserves assignments and academic history.
@@ -190,3 +336,110 @@ Verify in order:
 
 Also confirm that no timer, schedule, Twist action, result reopen flow,
 automatic MCQ scoring, or AI evaluation is present.
+## LSS-10 / LSS-11 manual verification
+
+No additional migration or environment setting is required for teacher reporting.
+Existing LSS-01/LSS-03 schema migrations must already be applied.
+
+1. Sign in as Super Admin and open Teachers. Search by each supported field;
+   combine status/type/registration filters, change all three sort orders and
+   directions, and traverse pages. Confirm total counts match the filters.
+2. Open a teacher from the directory and from both dashboard leaderboards and
+   recent registrations. Check legacy teachers with nullable profiles and new
+   teachers with no students/tests.
+3. Compare current student totals with active roster links and account statuses.
+   Check each activity KPI against that teacher's database records. Compare
+   Today, Yesterday, rolling ranges and custom inclusive Asia/Kolkata dates.
+4. Open all five tabs. Confirm school/class fields, tests, submitted attempts,
+   published marks and comments. Students use registration dates; Tests use
+   creation dates; Submissions use submission dates; Results use publication
+   dates. Academic history retains test-creator attribution after transfers.
+5. Confirm teachers/students cannot call any new admin endpoint, a non-teacher
+   detail ID returns 404, and unauthenticated requests are rejected. Confirm
+   no password hashes or session credentials appear in responses.
+6. Verify mobile tables scroll within their cards, filter/pagination keyboard
+   access, empty results and retry behavior. Latest login reflects retained
+   session creation; last activity is explicitly unavailable.
+
+## LSS-12 / LSS-13 manual verification
+
+No new migration or setting is required. Existing Super Admin, teacher-profile,
+single-owner and audit tables must already be installed.
+
+1. Deactivate a teacher from both directory and detail screens. Confirm the
+   dialog requires a reason, cancel leaves status unchanged, and success
+   refreshes status. Inspect the audit row for actor, target, reason and old/new
+   status. Try a stale expected status and confirm 409 without a new event.
+2. Keep that teacher logged in in another browser. Confirm the next protected
+   API request and login fail. Reactivate, verify old cookies still fail, then
+   log in afresh. Confirm students, credentials and academic records remain.
+3. Start generation and deactivate during the provider call. Confirm new
+   attempts cannot begin and in-flight output does not persist while inactive;
+   the batch reports failure. Repeat for single-question regeneration and
+   verify the original question is preserved. Provider work already sent may
+   still incur usage. Check deactivation racing with login and generation save.
+4. As a student of the deactivated teacher, start/resume an existing assigned
+   test, save/submit answers and open an existing published result. Teacher
+   status must not block these student actions.
+5. Open Students as Super Admin. Check all four global KPIs against the
+   database, search and combine teacher/class/status filters, and paginate.
+   Confirm unresolved includes missing/pending/inactive ownership links and
+   does not include active links to an inactive teacher.
+6. Open a student profile and each history tab, including historical work
+   from previous teachers. Verify only published results appear in Results.
+   Check teacher links, null profile fields, empty lists and error/retry states.
+7. Assign an unresolved student and transfer an owned student using reasoned
+   confirmation. Confirm active-teacher selection supports search/pagination,
+   exactly one owner remains, stale ownership returns 409, and audit/history
+   remain intact. Confirm inactive teachers cannot receive new ownership.
+8. Directly request all new APIs as teacher/student/anonymous and verify access
+   denial. Check modal keyboard focus, loading/success/error states and mobile
+   tables. No passwords, hashes or session tokens should be returned.
+
+## LSS-14 / LSS-15 setup and manual verification
+
+The owner must apply `0010_ai_usage_attempts` after the existing `0009` head
+before using AI analytics. From the configured backend environment, run
+`alembic upgrade head` manually. Codex has not run it. This adds a usage ledger
+only and does not backfill or rewrite existing academic records.
+
+Set `AI_MODEL_PRICING` in the backend environment to a JSON object keyed by
+the exact `provider:model`. Each entry requires nonnegative `input` and `output`
+USD prices per million tokens; `cached_input` is optional. Use approved current
+rates for your account. The default `{}` keeps cost unavailable. A shape example
+is `{"provider:model":{"input":"RATE","output":"RATE","cached_input":"RATE"}}`;
+replace RATE with numeric values before use. No prices are assumed. Rates are
+snapshotted per attempt; changing configuration does not rewrite past estimates.
+When cached usage or its rate is absent, the standard input rate is used for
+the estimate. Restart configuration through your usual manual process.
+
+1. As Super Admin, open Tests & Results. Combine search, teacher, class, subject,
+   status and inclusive IST date filters; traverse pages and compare counts
+   with the database. Completed counts submitted attempts; question KPIs ignore
+   test title/status because generated drafts need not belong to any test.
+2. Open a test and submitted attempt, inspect snapshots, reference answers,
+   submitted text/options, ordered private image previews, manual marks and
+   published results. Refresh expired image links. Check teacher/student links
+   and confirm no grading or publication controls are exposed.
+3. Open AI Usage before generating new content. Historical questions can be
+   counted but historical request/token/cost data must remain unavailable.
+   Generate one batch, trigger a retry, and regenerate one question. Verify
+   each actual provider call creates one unique operation/attempt row; retries
+   share an operation ID and regenerated calls have kind=regeneration.
+4. Compare provider-returned token values and duration with ledger fields.
+   Exercise provider/schema/semantic failures; failures must retain available
+   usage, successes must pass validation and interrupted work can remain pending.
+   Failed final persistence must not erase recorded provider consumption.
+5. With configured prices, manually verify `(uncached_input * input_rate +
+   cached_input * cached_rate + output * output_rate) / 1000000`. Verify
+   unknown rates/tokens remain null and partial sums are labelled known totals.
+6. Compare all-teacher/selected-teacher aggregates, model breakdown, top teachers
+   and daily/weekly/monthly trends. Check midnight IST boundaries and custom
+   ranges. Over 366 active buckets, confirm truncation notice and full summary.
+7. Request each new endpoint with student/teacher/anonymous credentials and
+   confirm denial. A mismatched test/attempt ID must return 404. Verify no
+   prompts, answers or credentials are stored in usage records or diagnostic logs.
+8. Verify existing generation/retry limits, deactivation guards and grading
+   workflows manually. Usage-write failures are logged and do not stop generation;
+   inspect backend logs if coverage is incomplete. Check loading, empty, retry,
+   mobile overflow and keyboard access on both new modules.

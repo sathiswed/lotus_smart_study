@@ -4,12 +4,12 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, or_, select
-from sqlalchemy.exc import IntegrityError
 
 from .dependencies import DB, Teacher
 from .enums import QuestionStatus, Role, TestStatus, UserStatus
 from .errors import APIError
 from .models import Attempt, Chapter, Curriculum, GenerationBatch, Question, StudentProfile, Subject, Term, Test, TestAssignment, TestQuestion, Textbook, Topic, User
+from .ownership import lock_owned_students, student_owned_by
 
 router = APIRouter(tags=["tests"])
 
@@ -33,28 +33,36 @@ class AssignmentUpdateIn(BaseModel):
     student_ids: list[uuid.UUID] = Field(min_length=1)
 
 
-async def owned_test(db: DB, test_id: uuid.UUID, teacher_id: uuid.UUID) -> Test:
-    test = await db.scalar(select(Test).where(Test.id == test_id, Test.teacher_id == teacher_id))
+async def owned_test(db: DB, test_id: uuid.UUID, teacher_id: uuid.UUID, *, lock: bool = False) -> Test:
+    statement = select(Test).where(Test.id == test_id, Test.teacher_id == teacher_id)
+    if lock:
+        statement = statement.with_for_update().execution_options(populate_existing=True)
+    test = await db.scalar(statement)
     if not test:
         raise APIError(404, "test_not_found", "Test not found")
     return test
 
 
-async def validate_students(db: DB, ids: list[uuid.UUID], curriculum_id: uuid.UUID) -> list[User]:
-    unique = list(dict.fromkeys(ids))
-    students = (await db.scalars(
-        select(User)
+async def validate_students(
+    db: DB,
+    ids: set[uuid.UUID],
+    curriculum_id: uuid.UUID,
+    locked_owned_ids: set[uuid.UUID],
+) -> None:
+    eligible = set((await db.scalars(
+        select(User.id)
         .join(StudentProfile, StudentProfile.user_id == User.id)
         .where(
-            User.id.in_(unique),
+            User.id.in_(ids & locked_owned_ids),
             User.role == Role.STUDENT,
             User.status == UserStatus.ACTIVE,
             StudentProfile.curriculum_id == curriculum_id,
         )
-    )).all()
-    if len(students) != len(unique):
-        raise APIError(422, "invalid_students", "Every assignment must reference an active student in the test curriculum")
-    return list(students)
+        .order_by(User.id)
+        .with_for_update(read=True, of=(User, StudentProfile))
+    )).all())
+    if eligible != ids:
+        raise APIError(422, "invalid_students", "Select active students from your roster in the test curriculum")
 
 
 async def validate_questions(
@@ -82,9 +90,18 @@ async def validate_questions(
 
 
 async def replace_assignments(db: DB, test: Test, student_ids: list[uuid.UUID]) -> None:
-    await validate_students(db, student_ids, test.curriculum_id)
-    await db.execute(delete(TestAssignment).where(TestAssignment.test_id == test.id))
-    for student_id in dict.fromkeys(student_ids):
+    existing = set((await db.scalars(assignment_ids_for_test(test.id))).all())
+    requested = set(student_ids)
+    locked_owned_ids = await lock_owned_students(db, existing | requested, test.teacher_id)
+    await validate_students(db, requested, test.curriculum_id, locked_owned_ids)
+    removed = (existing & locked_owned_ids) - requested
+    if removed:
+        await db.execute(delete(TestAssignment).where(
+            TestAssignment.test_id == test.id,
+            TestAssignment.student_id.in_(removed),
+        ))
+    # Out-of-scope legacy assignments stay in storage and are never returned.
+    for student_id in requested - existing:
         db.add(TestAssignment(test_id=test.id, student_id=student_id))
 
 
@@ -97,10 +114,20 @@ def test_payload(test: Test, question_ids: list[uuid.UUID], student_ids: list[uu
     }
 
 
-async def load_test_relations(db: DB, test_id: uuid.UUID):
-    question_ids = list((await db.scalars(select(TestQuestion.question_id).where(TestQuestion.test_id == test_id).order_by(TestQuestion.order))).all())
-    student_ids = list((await db.scalars(select(TestAssignment.student_id).where(TestAssignment.test_id == test_id))).all())
-    return question_ids, student_ids
+def assignment_ids_for_test(test_id: uuid.UUID):
+    return select(TestAssignment.student_id).where(TestAssignment.test_id == test_id)
+
+
+async def owned_assignment_ids(db: DB, test: Test) -> list[uuid.UUID]:
+    statement = assignment_ids_for_test(test.id).where(
+        student_owned_by(TestAssignment.student_id, test.teacher_id),
+    )
+    return list((await db.scalars(statement)).all())
+
+
+async def load_test_relations(db: DB, test: Test):
+    question_ids = list((await db.scalars(select(TestQuestion.question_id).where(TestQuestion.test_id == test.id).order_by(TestQuestion.order))).all())
+    return question_ids, await owned_assignment_ids(db, test)
 
 
 async def assignment_options(db: DB, test: Test) -> list[dict]:
@@ -119,6 +146,7 @@ async def assignment_options(db: DB, test: Test) -> list[dict]:
             )
             .where(
                 User.role == Role.STUDENT,
+                student_owned_by(User.id, test.teacher_id),
                 or_(
                     StudentProfile.curriculum_id == test.curriculum_id,
                     TestAssignment.id.is_not(None),
@@ -154,8 +182,16 @@ async def list_tests(db: DB, teacher: Teacher):
             )
             .join(Curriculum, Curriculum.id == Test.curriculum_id)
             .join(Subject, Subject.id == Test.subject_id)
-            .outerjoin(TestAssignment, TestAssignment.test_id == Test.id)
-            .outerjoin(Attempt, Attempt.test_id == Test.id)
+            .outerjoin(
+                TestAssignment,
+                (TestAssignment.test_id == Test.id)
+                & student_owned_by(TestAssignment.student_id, teacher.id),
+            )
+            .outerjoin(
+                Attempt,
+                (Attempt.test_id == Test.id)
+                & student_owned_by(Attempt.student_id, teacher.id),
+            )
             .where(Test.teacher_id == teacher.id)
             .group_by(Test.id, Curriculum.id, Subject.id)
             .order_by(Test.created_at.desc(), Test.id)
@@ -183,8 +219,12 @@ async def list_tests(db: DB, teacher: Teacher):
 
 
 @router.get("/students")
-async def list_students(db: DB, _: Teacher, curriculum_id: uuid.UUID | None = Query(default=None)):
-    statement = select(User).join(StudentProfile, StudentProfile.user_id == User.id).where(User.role == Role.STUDENT, User.status == UserStatus.ACTIVE)
+async def list_students(db: DB, teacher: Teacher, curriculum_id: uuid.UUID | None = Query(default=None)):
+    statement = select(User).join(StudentProfile, StudentProfile.user_id == User.id).where(
+        User.role == Role.STUDENT,
+        User.status == UserStatus.ACTIVE,
+        student_owned_by(User.id, teacher.id),
+    )
     if curriculum_id is not None:
         statement = statement.where(StudentProfile.curriculum_id == curriculum_id)
     rows = (await db.scalars(statement.order_by(User.name))).all()
@@ -197,7 +237,6 @@ async def create_test(payload: TestCreateIn, db: DB, teacher: Teacher):
     if not batch:
         raise APIError(404, "generation_batch_not_found", "Generation batch not found")
     questions = await validate_questions(db, batch.id, payload.question_ids)
-    await validate_students(db, payload.student_ids, batch.curriculum_id)
     test = Test(teacher_id=teacher.id, generation_batch_id=batch.id, curriculum_id=batch.curriculum_id, subject_id=batch.subject_id, textbook_id=batch.textbook_id, title=payload.title.strip(), instructions=payload.instructions, total_marks=sum(x.marks for x in questions))
     db.add(test)
     await db.flush()
@@ -212,13 +251,13 @@ async def create_test(payload: TestCreateIn, db: DB, teacher: Teacher):
     await replace_assignments(db, test, payload.student_ids)
     await db.commit()
     await db.refresh(test)
-    return test_payload(test, payload.question_ids, payload.student_ids)
+    return test_payload(test, payload.question_ids, await owned_assignment_ids(db, test))
 
 
 @router.get("/tests/{test_id}")
 async def get_test(test_id: uuid.UUID, db: DB, teacher: Teacher):
     test = await owned_test(db, test_id, teacher.id)
-    question_ids, student_ids = await load_test_relations(db, test.id)
+    question_ids, student_ids = await load_test_relations(db, test)
     snapshots = (await db.scalars(select(TestQuestion).where(TestQuestion.test_id == test.id).order_by(TestQuestion.order))).all()
     data = test_payload(test, question_ids, student_ids)
     data["questions"] = [{"id": x.id, "question_id": x.question_id, "order": x.order, "text": x.text, "type": x.type, "marks": x.marks, "options": x.options, "correct_option_id": x.correct_option_id, "reference_answer": x.reference_answer, "board_label": x.board_label, "class_level": x.class_level, "subject_label": x.subject_label, "textbook_label": x.textbook_label, "term_label": x.term_label, "chapter_label": x.chapter_label, "topic_label": x.topic_label} for x in snapshots]
@@ -228,7 +267,7 @@ async def get_test(test_id: uuid.UUID, db: DB, teacher: Teacher):
 
 @router.patch("/tests/{test_id}")
 async def update_test(test_id: uuid.UUID, payload: TestUpdateIn, db: DB, teacher: Teacher):
-    test = await owned_test(db, test_id, teacher.id)
+    test = await owned_test(db, test_id, teacher.id, lock=True)
     if test.status != TestStatus.DRAFT:
         raise APIError(409, "test_published", "Published tests are immutable")
     if payload.title is not None:
@@ -249,59 +288,42 @@ async def update_test(test_id: uuid.UUID, payload: TestUpdateIn, db: DB, teacher
     if payload.student_ids is not None:
         await replace_assignments(db, test, payload.student_ids)
     await db.commit()
-    question_ids, student_ids = await load_test_relations(db, test.id)
+    question_ids, student_ids = await load_test_relations(db, test)
     return test_payload(test, question_ids, student_ids)
 
 
 @router.post("/tests/{test_id}/assignments")
 async def update_assignments(test_id: uuid.UUID, payload: AssignmentUpdateIn, db: DB, teacher: Teacher):
-    test = await db.scalar(
-        select(Test)
-        .where(Test.id == test_id, Test.teacher_id == teacher.id)
-        .with_for_update()
-    )
-    if not test:
-        raise APIError(404, "test_not_found", "Test not found")
-    durable_test_id = test.id
-    requested = list(dict.fromkeys(payload.student_ids))
-    await validate_students(db, requested, test.curriculum_id)
-    existing = set(
-        (await db.scalars(select(TestAssignment.student_id).where(TestAssignment.test_id == test.id))).all()
-    )
-    added = [student_id for student_id in requested if student_id not in existing]
+    test = await owned_test(db, test_id, teacher.id, lock=True)
+    requested = set(payload.student_ids)
+    locked_owned_ids = await lock_owned_students(db, requested, teacher.id)
+    await validate_students(db, requested, test.curriculum_id, locked_owned_ids)
+    existing = set(await owned_assignment_ids(db, test))
+    added = requested - existing
     for student_id in added:
         db.add(TestAssignment(test_id=test.id, student_id=student_id))
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        # A concurrent repeat may have inserted the same unique assignment.
-        # Return the durable assignment set rather than removing or replacing it.
-    test = await owned_test(db, durable_test_id, teacher.id)
-    student_ids = list(
-        (await db.scalars(select(TestAssignment.student_id).where(TestAssignment.test_id == durable_test_id))).all()
-    )
+    await db.commit()
+    student_ids = await owned_assignment_ids(db, test)
     return {
         "test_id": test.id,
         "student_ids": student_ids,
-        "added_student_ids": [student_id for student_id in added if student_id in student_ids],
+        "added_student_ids": [student_id for student_id in student_ids if student_id in added],
         "assignment_students": await assignment_options(db, test),
     }
 
 
 @router.post("/tests/{test_id}/publish")
 async def publish_test(test_id: uuid.UUID, db: DB, teacher: Teacher):
-    test = await db.scalar(select(Test).where(Test.id == test_id, Test.teacher_id == teacher.id).with_for_update())
-    if not test:
-        raise APIError(404, "test_not_found", "Test not found")
+    test = await owned_test(db, test_id, teacher.id, lock=True)
     if test.status == TestStatus.PUBLISHED:
-        question_ids, student_ids = await load_test_relations(db, test.id)
+        question_ids, student_ids = await load_test_relations(db, test)
         return test_payload(test, question_ids, student_ids)
     snapshots = (await db.scalars(select(TestQuestion).where(TestQuestion.test_id == test.id).order_by(TestQuestion.order))).all()
-    assignments = (await db.scalars(select(TestAssignment).where(TestAssignment.test_id == test.id))).all()
-    if not snapshots or not assignments:
-        raise APIError(409, "test_incomplete", "A test requires questions and at least one assigned student")
-    await validate_students(db, [x.student_id for x in assignments], test.curriculum_id)
+    assigned_ids = await owned_assignment_ids(db, test)
+    locked_owned_ids = await lock_owned_students(db, assigned_ids, teacher.id)
+    if not snapshots or not locked_owned_ids:
+        raise APIError(409, "test_incomplete", "A test requires questions and at least one assigned student from your roster")
+    await validate_students(db, locked_owned_ids, test.curriculum_id, locked_owned_ids)
     questions = await validate_questions(
         db,
         test.generation_batch_id,
@@ -320,7 +342,7 @@ async def publish_test(test_id: uuid.UUID, db: DB, teacher: Teacher):
     test.status = TestStatus.PUBLISHED
     test.published_at = datetime.now(UTC)
     await db.commit()
-    return test_payload(test, [x.question_id for x in snapshots], [x.student_id for x in assignments])
+    return test_payload(test, [x.question_id for x in snapshots], await owned_assignment_ids(db, test))
 
 
 def _board_label(curriculum: Curriculum) -> str:

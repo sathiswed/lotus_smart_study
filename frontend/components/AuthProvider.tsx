@@ -9,6 +9,7 @@ interface AuthContextValue { user: User | null; loading: boolean; refresh: () =>
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function authenticatedLanding(user: User) {
+  if (user.role === "super_admin") return "/admin";
   return user.role === "student" && user.must_change_password ? "/student/change-password" : `/${user.role}`;
 }
 
@@ -29,7 +30,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, expired);
   }, []);
   const logout = async () => { await api<void>("/auth/logout", { method: "POST" }).catch(() => undefined); setUser(null); router.replace("/"); };
-  useEffect(() => { if (!loading && !user && pathname !== "/") router.replace("/"); }, [loading, user, pathname, router]);
+  useEffect(() => {
+    if (!loading && !user && pathname !== "/" && pathname !== "/register/teacher") {
+      router.replace("/");
+    }
+  }, [loading, user, pathname, router]);
   return <AuthContext.Provider value={{user, loading, refresh, logout}}>{children}</AuthContext.Provider>;
 }
 

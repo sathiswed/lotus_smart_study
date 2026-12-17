@@ -3,35 +3,52 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Response
-from sqlalchemy import delete, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 
 from .config import get_settings
 from .dependencies import DB, Student
 from .enums import AnswerType, AttemptStatus, ImageStatus, QuestionType, ResultStatus, TestStatus
 from .errors import APIError
 from .models import AnswerImage, Attempt, Curriculum, QuestionEvaluation, Result, StudentAnswer, Subject, Test, TestAssignment, TestQuestion
+from .ownership import lock_owned_students, student_owned_by
 from .schemas import AnswerSaveIn, CompleteUploadIn, ImageOrderIn, UploadUrlIn
 from .storage import ALLOWED_IMAGE_TYPES, run_storage, storage
 
 router = APIRouter(prefix="/student", tags=["student"])
 
 
-async def assigned_test(db: DB, test_id: uuid.UUID, student_id: uuid.UUID) -> Test:
+async def assigned_test(
+    db: DB, test_id: uuid.UUID, student_id: uuid.UUID, *, lock_ownership: bool = False
+) -> Test:
     test = await db.scalar(
         select(Test).join(TestAssignment, TestAssignment.test_id == Test.id).where(
-            Test.id == test_id, Test.status == TestStatus.PUBLISHED, TestAssignment.student_id == student_id
+            Test.id == test_id,
+            Test.status == TestStatus.PUBLISHED,
+            TestAssignment.student_id == student_id,
+            student_owned_by(student_id, Test.teacher_id),
         )
     )
     if not test:
         raise APIError(404, "test_not_found", "Test not found")
+    if lock_ownership and student_id not in await lock_owned_students(db, [student_id], test.teacher_id):
+        raise APIError(404, "test_not_found", "Test not found")
     return test
 
 
-async def owned_attempt(db: DB, attempt_id: uuid.UUID, student_id: uuid.UUID) -> Attempt:
-    attempt = await db.scalar(select(Attempt).where(Attempt.id == attempt_id, Attempt.student_id == student_id))
+async def owned_attempt(
+    db: DB, attempt_id: uuid.UUID, student_id: uuid.UUID, *, lock_for_write: bool = False
+) -> Attempt:
+    statement = select(Attempt).where(Attempt.id == attempt_id, Attempt.student_id == student_id)
+    attempt = await db.scalar(statement)
     if not attempt:
         raise APIError(404, "attempt_not_found", "Attempt not found")
+    if lock_for_write:
+        # Use the same roster-before-attempt order as teacher evaluation.
+        await assigned_test(db, attempt.test_id, student_id, lock_ownership=True)
+        attempt = await db.scalar(statement.with_for_update().execution_options(populate_existing=True))
+        if not attempt:
+            raise APIError(404, "attempt_not_found", "Attempt not found")
     return attempt
 
 
@@ -42,7 +59,7 @@ def student_question(row: TestQuestion):
 @router.get("/dashboard")
 async def dashboard(db: DB, student: Student):
     available_rows = (await db.execute(
-        select(Test, Attempt, Curriculum, Subject).join(TestAssignment, TestAssignment.test_id == Test.id).join(Curriculum, Curriculum.id == Test.curriculum_id).join(Subject, Subject.id == Test.subject_id).outerjoin(
+        select(Test, Attempt, Curriculum, Subject, student_owned_by(student.id, Test.teacher_id).label("current_owner")).join(TestAssignment, TestAssignment.test_id == Test.id).join(Curriculum, Curriculum.id == Test.curriculum_id).join(Subject, Subject.id == Test.subject_id).outerjoin(
             Attempt, (Attempt.test_id == Test.id) & (Attempt.student_id == student.id)
         ).where(TestAssignment.student_id == student.id, Test.status == TestStatus.PUBLISHED).order_by(Test.published_at.desc())
     )).all()
@@ -57,10 +74,11 @@ async def dashboard(db: DB, student: Student):
     )).all()
     available = []
     submitted = []
-    for test, attempt, curriculum, subject in available_rows:
+    for test, attempt, curriculum, subject, current_owner in available_rows:
         scope = {"board": curriculum.board, "state_code": curriculum.state_code, "class_level": curriculum.class_level, "subject_title": subject.title}
         if not attempt or attempt.status == AttemptStatus.IN_PROGRESS:
-            available.append({"id": test.id, "title": test.title, "total_marks": test.total_marks, "attempt_id": attempt.id if attempt else None, "attempt_status": attempt.status if attempt else None, **scope})
+            if current_owner:
+                available.append({"id": test.id, "title": test.title, "total_marks": test.total_marks, "attempt_id": attempt.id if attempt else None, "attempt_status": attempt.status if attempt else None, **scope})
         elif attempt.status != AttemptStatus.RESULT_PUBLISHED:
             submitted.append({"id": test.id, "title": test.title, "total_marks": test.total_marks, "attempt_id": attempt.id, "attempt_status": attempt.status, "submitted_at": attempt.submitted_at, **scope})
     completed = [{"attempt_id": attempt.id, "test_id": test.id, "title": test.title, "awarded_total": result.awarded_total, "max_total": result.max_total, "percentage": result.percentage, "published_at": result.published_at, "board": curriculum.board, "state_code": curriculum.state_code, "class_level": curriculum.class_level, "subject_title": subject.title} for result, attempt, test, curriculum, subject in result_rows]
@@ -71,7 +89,10 @@ async def dashboard(db: DB, student: Student):
 async def test_history(db: DB, student: Student):
     rows = (
         await db.execute(
-            select(TestAssignment, Test, Attempt, Result, Curriculum, Subject)
+            select(
+                TestAssignment, Test, Attempt, Result, Curriculum, Subject,
+                student_owned_by(student.id, Test.teacher_id).label("current_owner"),
+            )
             .join(Test, Test.id == TestAssignment.test_id)
             .join(Curriculum, Curriculum.id == Test.curriculum_id)
             .join(Subject, Subject.id == Test.subject_id)
@@ -90,8 +111,8 @@ async def test_history(db: DB, student: Student):
             )
         )
     ).all()
-    test_ids = [test.id for _, test, _, _, _, _ in rows]
-    attempt_ids = [attempt.id for _, _, attempt, _, _, _ in rows if attempt]
+    test_ids = [test.id for _, test, _, _, _, _, _ in rows]
+    attempt_ids = [attempt.id for _, _, attempt, _, _, _, _ in rows if attempt]
     question_counts = dict(
         (
             await db.execute(
@@ -124,7 +145,7 @@ async def test_history(db: DB, student: Student):
             answered_by_attempt.setdefault(answer.attempt_id, set()).add(answer.test_question_id)
 
     items = []
-    for assignment, test, attempt, result, curriculum, subject in rows:
+    for assignment, test, attempt, result, curriculum, subject, current_owner in rows:
         question_count = int(question_counts.get(test.id, 0))
         answered_count = len(answered_by_attempt.get(attempt.id, set())) if attempt else 0
         published_result = result if result and result.status == ResultStatus.PUBLISHED else None
@@ -143,6 +164,7 @@ async def test_history(db: DB, student: Student):
             "answered_count": answered_count,
             "unanswered_count": max(0, question_count - answered_count) if attempt else question_count,
             "status": attempt.status if attempt else "assigned",
+            "can_continue": current_owner and (not attempt or attempt.status == AttemptStatus.IN_PROGRESS),
             "result_published": published_result is not None,
             "board": curriculum.board,
             "state_code": curriculum.state_code,
@@ -162,27 +184,29 @@ async def get_test(test_id: uuid.UUID, db: DB, student: Student):
 
 @router.post("/tests/{test_id}/attempts", status_code=201)
 async def start_attempt(test_id: uuid.UUID, db: DB, student: Student, response: Response):
-    test = await assigned_test(db, test_id, student.id)
-    attempt = await db.scalar(select(Attempt).where(Attempt.test_id == test.id, Attempt.student_id == student.id))
-    if attempt:
+    test = await assigned_test(db, test_id, student.id, lock_ownership=True)
+    attempt = await db.scalar(
+        insert(Attempt)
+        .values(test_id=test.id, student_id=student.id)
+        .on_conflict_do_nothing(index_elements=[Attempt.test_id, Attempt.student_id])
+        .returning(Attempt)
+    )
+    if attempt is None:
+        attempt = await db.scalar(
+            select(Attempt).where(Attempt.test_id == test.id, Attempt.student_id == student.id)
+        )
+        if attempt is None:
+            raise APIError(409, "attempt_conflict", "Could not start the attempt. Try again.")
         response.status_code = 200
-        return {"id": attempt.id, "test_id": attempt.test_id, "status": attempt.status, "started_at": attempt.started_at}
-    attempt = Attempt(test_id=test.id, student_id=student.id)
-    db.add(attempt)
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        attempt = await db.scalar(select(Attempt).where(Attempt.test_id == test.id, Attempt.student_id == student.id))
-        response.status_code = 200
-        return {"id": attempt.id, "test_id": attempt.test_id, "status": attempt.status, "started_at": attempt.started_at}
-    await db.refresh(attempt)
+    await db.commit()
     return {"id": attempt.id, "test_id": attempt.test_id, "status": attempt.status, "started_at": attempt.started_at}
 
 
 @router.get("/attempts/{attempt_id}")
 async def get_attempt(attempt_id: uuid.UUID, db: DB, student: Student):
     attempt = await owned_attempt(db, attempt_id, student.id)
+    if attempt.status == AttemptStatus.IN_PROGRESS:
+        await assigned_test(db, attempt.test_id, student.id)
     test = await db.get(Test, attempt.test_id)
     questions = (await db.scalars(select(TestQuestion).where(TestQuestion.test_id == attempt.test_id).order_by(TestQuestion.order))).all()
     answers = (await db.scalars(select(StudentAnswer).where(StudentAnswer.attempt_id == attempt.id))).all()
@@ -205,13 +229,7 @@ async def get_attempt(attempt_id: uuid.UUID, db: DB, student: Student):
 async def save_answer(attempt_id: uuid.UUID, test_question_id: uuid.UUID, payload: AnswerSaveIn, db: DB, student: Student):
     # Serialize autosaves for one attempt so version checks also protect the
     # first insert, not only updates to an existing answer row.
-    attempt = await db.scalar(
-        select(Attempt)
-        .where(Attempt.id == attempt_id, Attempt.student_id == student.id)
-        .with_for_update()
-    )
-    if not attempt:
-        raise APIError(404, "attempt_not_found", "Attempt not found")
+    attempt = await owned_attempt(db, attempt_id, student.id, lock_for_write=True)
     if attempt.status != AttemptStatus.IN_PROGRESS:
         raise APIError(409, "attempt_locked", "Submitted attempts are read-only")
     question = await db.scalar(select(TestQuestion).where(TestQuestion.id == test_question_id, TestQuestion.test_id == attempt.test_id))
@@ -245,9 +263,7 @@ async def save_answer(attempt_id: uuid.UUID, test_question_id: uuid.UUID, payloa
 
 @router.post("/attempts/{attempt_id}/submit")
 async def submit_attempt(attempt_id: uuid.UUID, db: DB, student: Student):
-    attempt = await db.scalar(select(Attempt).where(Attempt.id == attempt_id, Attempt.student_id == student.id).with_for_update())
-    if not attempt:
-        raise APIError(404, "attempt_not_found", "Attempt not found")
+    attempt = await owned_attempt(db, attempt_id, student.id, lock_for_write=True)
     if attempt.status != AttemptStatus.IN_PROGRESS:
         return {"id": attempt.id, "status": attempt.status, "submitted_at": attempt.submitted_at}
     answer_ids = list((await db.scalars(select(StudentAnswer.id).where(StudentAnswer.attempt_id == attempt.id))).all())
@@ -278,22 +294,22 @@ async def owned_answer(
     *,
     lock_attempt: bool = False,
 ):
-    statement = (
-        select(StudentAnswer, Attempt)
+    attempt_id = await db.scalar(
+        select(Attempt.id)
+        .select_from(StudentAnswer)
         .join(Attempt, Attempt.id == StudentAnswer.attempt_id)
         .where(StudentAnswer.id == answer_id, Attempt.student_id == student_id)
     )
-    if lock_attempt:
-        # Image mutations and submission serialize on the same Attempt row.
-        # Once this lock is acquired, the status check below cannot race with
-        # submission and no image change can commit after the attempt locks.
-        statement = statement.with_for_update(of=Attempt)
-    row = (await db.execute(statement)).first()
-    if not row:
+    if attempt_id is None:
         raise APIError(404, "answer_not_found", "Answer not found")
-    answer, attempt = row
+    attempt = await owned_attempt(db, attempt_id, student_id, lock_for_write=lock_attempt)
+    if not lock_attempt:
+        await assigned_test(db, attempt.test_id, student_id)
     if attempt.status != AttemptStatus.IN_PROGRESS:
         raise APIError(409, "attempt_locked", "Submitted attempts are read-only")
+    answer = await db.get(StudentAnswer, answer_id)
+    if answer is None:
+        raise APIError(404, "answer_not_found", "Answer not found")
     return answer, attempt
 
 

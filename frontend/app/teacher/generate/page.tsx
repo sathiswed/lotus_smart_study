@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { api } from "@/lib/api";
@@ -93,7 +92,7 @@ export default function GeneratePage() {
 
   if (loading) return <Spinner label="Loading curriculum options..." />;
   return <>
-    <div className="page-header"><div><p className="eyebrow">Curriculum-grounded generation</p><h1>Question &amp; Test Generation</h1><p className="muted">Select an exact board, class, subject, textbook and chapter. Generation never broadens beyond that source.</p></div><Link className="button secondary" href="/teacher/textbooks">Manage textbooks</Link></div>
+    <div className="page-header"><div><p className="eyebrow">Curriculum-grounded generation</p><h1>Question &amp; Test Generation</h1><p className="muted">Select an exact board, class, subject, textbook and chapter. Generation never broadens beyond that source.</p></div></div>
     {error && <Notice kind="error">{error}</Notice>}
     <form onSubmit={submit} className="stack">
       <section className="card"><h2>Curriculum and textbook</h2><div className="grid three">
@@ -105,7 +104,7 @@ export default function GeneratePage() {
         <label>Chapter<select value={chapterId} onChange={event => setChapterId(event.target.value)} disabled={!textbookId || !chapters.length}><option value="">Choose chapter</option>{chapters.map(item => <option key={item.id} value={item.id} disabled={!item.content_available}>{item.term_title ? `${item.term_title} - ` : ""}{item.code}. {item.title}{item.content_available ? "" : " (not indexed)"}</option>)}</select></label>
         <label>Topic (optional)<select value={topicId} onChange={event => setTopicId(event.target.value)} disabled={!chapterId || !topics.length}><option value="">Whole chapter</option>{topics.map(item => <option key={item.id} value={item.id}>{item.section_code} {item.title}</option>)}</select></label>
       </div>
-      {!curriculum || subjects.length === 0 ? <Empty>No subjects or textbooks are configured for this board and class. Upload curriculum material to continue.</Empty> : subjectId && textbooks.length === 0 ? <Empty>No textbooks have been uploaded for this subject.</Empty> : selectedBook && <div className="availability-row"><Pill>{selectedBook.processing_status}</Pill><span>{selectedBook.content_available ? `${selectedBook.indexed_chunk_count} indexed source sections available` : "Generation remains disabled until extraction and indexing are complete."}</span></div>}
+      {!curriculum || subjects.length === 0 ? <Empty>No subjects or textbooks are configured for this board and class. Ask a Super Admin to add curriculum material.</Empty> : subjectId && textbooks.length === 0 ? <Empty>No textbooks have been uploaded for this subject.</Empty> : selectedBook && <div className="availability-row"><Pill>{selectedBook.processing_status}</Pill><span>{selectedBook.content_available ? `${selectedBook.indexed_chunk_count} indexed source sections available` : "Generation remains disabled until extraction and indexing are complete."}</span></div>}
       </section>
       <section className="card"><h2>Question pattern</h2><div className="question-pattern-grid"><strong>Question type</strong><strong>Count</strong><strong>Marks each</strong>{questionTypes.map(([key, label]) => <div className="question-pattern-row" key={key}><span>{label}</span><input aria-label={`${label} count`} type="number" min="0" max={MAX_PER_TYPE} value={counts[key]} onChange={event => setCounts(current => ({ ...current, [key]: Math.min(MAX_PER_TYPE, Math.max(0, Number(event.target.value) || 0)) }))} /><input aria-label={`${label} marks`} type="number" min="1" max="100" value={marks[key]} onChange={event => setMarks(current => ({ ...current, [key]: Math.min(100, Math.max(1, Number(event.target.value) || 1)) }))} /></div>)}</div><p><strong>{totalQuestions}</strong> of {MAX_TOTAL} questions | <strong>{totalMarks}</strong> calculated marks</p></section>
       <section className="card"><h2>Difficulty and framing</h2><div className="grid two"><label>Difficulty<select value={difficulty} onChange={event => setDifficulty(event.target.value)}><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option><option value="mixed">Mixed</option></select></label><label>Style<select value={style} onChange={event => setStyle(event.target.value)}><option value="standard">Standard</option><option value="cbse_style">Board-style framing</option><option value="challenging">Challenging</option></select></label></div><p className="muted">Framing preferences do not claim authoritative board-pattern grounding unless approved reference material exists.</p></section>

@@ -7,6 +7,9 @@ from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from ..enums import Role, UserStatus
+from ..errors import APIError
+from ..models import User
 
 from ..enums import (
     Difficulty as DbDifficulty,
@@ -64,6 +67,13 @@ class QuestionDraft:
 
 
 class SqlGenerationRepository:
+    async def require_active_teacher(self, teacher_id: UUID, *, lock: bool = False) -> None:
+        statement = select(User.status).where(User.id == teacher_id, User.role == Role.TEACHER)
+        if lock:
+            statement = statement.with_for_update()
+        if await self.session.scalar(statement) != UserStatus.ACTIVE:
+            raise APIError(403, "teacher_inactive", "Generation requires an active teacher account")
+
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
@@ -130,6 +140,11 @@ class SqlGenerationRepository:
     async def mark_generating(
         self, batch_id: UUID, provider: str, model: str, prompt_version: str
     ) -> None:
+        teacher_id = await self.session.scalar(select(GenerationBatch.teacher_id).where(GenerationBatch.id == batch_id))
+        if teacher_id is None:
+            raise GenerationRecordNotFound("Generation batch not found")
+        # Match the account-before-batch order used when saving generated output.
+        await self.require_active_teacher(teacher_id, lock=True)
         batch = await self.session.scalar(
             select(GenerationBatch)
             .where(GenerationBatch.id == batch_id)
@@ -175,6 +190,7 @@ class SqlGenerationRepository:
     async def save_batch_questions(
         self, batch: BatchContext, drafts: list[QuestionDraft], *, commit: bool = True
     ) -> list[UUID]:
+        await self.require_active_teacher(batch.teacher_id, lock=True)
         records: list[Question] = []
         for draft in drafts:
             question = draft.question
@@ -212,6 +228,7 @@ class SqlGenerationRepository:
         return [record.id for record in records]
 
     async def fail_batch(self, batch_id: UUID, reason: str) -> None:
+        await self.session.rollback()
         batch = await self.session.get(GenerationBatch, batch_id)
         if batch is not None:
             batch.status = GenerationStatus.FAILED

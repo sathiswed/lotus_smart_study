@@ -3,8 +3,8 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import type {
-  BoardCode, BoardOption, DetectedTextbookChapter, ManagedTextbook,
-  Subject, Term, Textbook, TextbookFile,
+  BoardCode, BoardOption, Chapter, DetectedTextbookChapter, ManagedTextbook,
+  Subject, Term, Textbook, TextbookFile, Topic,
 } from "@/lib/types";
 import { Empty, Notice, Pill, Spinner } from "@/components/Ui";
 
@@ -15,7 +15,132 @@ type UploadGrant = {
   required_headers: Record<string, string>;
 };
 type LocalUpload = { name: string; status: string; error?: string };
+type ManagedTopic = Topic & { is_enabled: boolean; content_available: boolean };
 const fileSize = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+
+function TextbookSettings({
+  book, indexRevision, onSaved,
+}: {
+  book: Textbook;
+  indexRevision: number;
+  onSaved: (book: ManagedTextbook) => void;
+}) {
+  const [title, setTitle] = useState(book.title);
+  const [academicYear, setAcademicYear] = useState(book.academic_year ?? "");
+  const [edition, setEdition] = useState(book.edition);
+  const [savingBook, setSavingBook] = useState(false);
+  const [chapters, setChapters] = useState<Chapter[] | null>(null);
+  const [chapterId, setChapterId] = useState("");
+  const [topics, setTopics] = useState<ManagedTopic[] | null>(null);
+  const [savingTopic, setSavingTopic] = useState("");
+  const [bookMessage, setBookMessage] = useState("");
+  const [bookError, setBookError] = useState("");
+  const [topicError, setTopicError] = useState("");
+
+  useEffect(() => {
+    const request = new AbortController();
+    api<{ items: Chapter[] }>(`/curriculum/textbooks/${book.id}/chapters`, { signal: request.signal })
+      .then(({ items }) => {
+        setChapters(items);
+        setChapterId(current => items.some(chapter => chapter.id === current) ? current : "");
+      })
+      .catch(caught => {
+        if (request.signal.aborted) return;
+        setChapters([]);
+        setTopicError(caught instanceof Error ? caught.message : "Chapters could not be loaded");
+      });
+    return () => request.abort();
+  }, [book.id, indexRevision]);
+
+  useEffect(() => {
+    setTopics(null);
+    if (!chapterId) return;
+    setTopicError("");
+    const request = new AbortController();
+    api<{ items: ManagedTopic[] }>(
+      `/admin/textbooks/${book.id}/chapters/${chapterId}/topics`, { signal: request.signal },
+    ).then(({ items }) => setTopics(items)).catch(caught => {
+      if (request.signal.aborted) return;
+      setTopics([]);
+      setTopicError(caught instanceof Error ? caught.message : "Topics could not be loaded");
+    });
+    return () => request.abort();
+  }, [book.id, chapterId, indexRevision]);
+
+  async function saveBook(event: FormEvent) {
+    event.preventDefault();
+    setBookMessage("");
+    setBookError("");
+    if (!title.trim() || !edition.trim()) {
+      setBookError("Enter a title and edition.");
+      return;
+    }
+    setSavingBook(true);
+    try {
+      const { textbook } = await api<{ textbook: ManagedTextbook }>(`/admin/textbooks/${book.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title: title.trim(), academic_year: academicYear.trim() || null, edition: edition.trim() }),
+      });
+      onSaved(textbook);
+      setTitle(textbook.title);
+      setAcademicYear(textbook.academic_year ?? "");
+      setEdition(textbook.edition);
+      setBookMessage("Textbook details saved.");
+    } catch (caught) {
+      setBookError(caught instanceof Error ? caught.message : "Textbook details could not be saved");
+    } finally {
+      setSavingBook(false);
+    }
+  }
+
+  async function setTopicEnabled(topic: ManagedTopic) {
+    const enabled = !topic.is_enabled;
+    setTopicError("");
+    setSavingTopic(topic.id);
+    try {
+      const { topic: updated } = await api<{ topic: ManagedTopic }>(
+        `/admin/textbooks/${book.id}/chapters/${topic.chapter_id}/topics/${topic.id}`,
+        { method: "PATCH", body: JSON.stringify({ is_enabled: enabled }) },
+      );
+      setTopics(current => current?.map(item => item.id === updated.id ? updated : item) ?? null);
+    } catch (caught) {
+      setTopicError(caught instanceof Error ? caught.message : "Topic availability could not be saved");
+    } finally {
+      setSavingTopic("");
+    }
+  }
+
+  return <details className="card textbook-setup">
+    <summary>Manage selected textbook</summary>
+    <div className="grid two textbook-setup-grid">
+      <form className="stack" onSubmit={saveBook}>
+        <h3>Textbook details</h3>
+        {bookError && <Notice kind="error">{bookError}</Notice>}
+        {bookMessage && <Notice kind="success">{bookMessage}</Notice>}
+        <label>Title<input required maxLength={255} value={title} onChange={event => setTitle(event.target.value)} /></label>
+        <label>Academic year (optional)<input maxLength={40} value={academicYear} onChange={event => setAcademicYear(event.target.value)} /></label>
+        <label>Edition<input required maxLength={80} value={edition} onChange={event => setEdition(event.target.value)} /></label>
+        <button type="submit" disabled={savingBook}>{savingBook ? "Saving..." : "Save textbook details"}</button>
+      </form>
+      <div className="stack">
+        <h3>Topic availability</h3>
+        {topicError && <Notice kind="error">{topicError}</Notice>}
+        <label>Chapter<select disabled={!chapters?.length || Boolean(savingTopic)} value={chapterId} onChange={event => setChapterId(event.target.value)}>
+          <option value="">Choose chapter</option>
+          {chapters?.map(chapter => <option key={chapter.id} value={chapter.id}>{chapter.term_title ? `${chapter.term_title} - ` : ""}{chapter.code}. {chapter.title}</option>)}
+        </select></label>
+        {chapters === null ? <Spinner /> : !chapters.length ? <Empty>No chapters are configured for this textbook.</Empty> : chapterId && (topics === null ? <Spinner /> : !topics.length ? <Empty>No topics are configured for this chapter.</Empty> : <div className="upload-queue">
+          {topics.map(topic => <div className="upload-queue-row" key={topic.id}>
+            <div><strong>{topic.section_code} {topic.title}</strong>{!topic.content_available && <p className="muted">No indexed source text</p>}</div>
+            <button type="button" className="secondary" disabled={Boolean(savingTopic) || (!topic.is_enabled && !topic.content_available)} onClick={() => void setTopicEnabled(topic)}>
+              {savingTopic === topic.id ? "Saving..." : topic.is_enabled ? "Disable topic" : "Enable topic"}
+            </button>
+          </div>)}
+        </div>)}
+      </div>
+    </div>
+  </details>;
+}
 
 export default function TextbooksPage() {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -37,6 +162,7 @@ export default function TextbooksPage() {
   const [reviews, setReviews] = useState<Record<string, DetectedTextbookChapter[]>>({});
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [fileErrors, setFileErrors] = useState<Record<string, string>>({});
+  const [indexRevision, setIndexRevision] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -88,7 +214,7 @@ export default function TextbooksPage() {
   const loadFiles = useCallback(async () => {
     if (!textbookId || !termId) { setFiles(null); return; }
     try {
-      const data = await api<{ items: TextbookFile[] }>(`/teacher/textbooks/${textbookId}/files?term_id=${termId}`);
+      const data = await api<{ items: TextbookFile[] }>(`/admin/textbooks/${textbookId}/files?term_id=${termId}`);
       setFiles(data.items);
       setReviews(current => {
         const next = { ...current };
@@ -121,7 +247,7 @@ export default function TextbooksPage() {
     let createdId = "";
     try {
       updateLocal(file.name, "requesting upload");
-      const grant = await api<UploadGrant>(`/teacher/textbooks/${textbookId}/files/upload-url`, {
+      const grant = await api<UploadGrant>(`/admin/textbooks/${textbookId}/files/upload-url`, {
         method: "POST",
         body: JSON.stringify({ term_id: termId, file_name: file.name, content_type: "application/pdf", byte_size: file.size }),
       });
@@ -129,11 +255,11 @@ export default function TextbooksPage() {
       updateLocal(file.name, "uploading");
       const uploaded = await fetch(grant.upload_url, { method: grant.upload_method, headers: grant.required_headers, body: file });
       if (!uploaded.ok) {
-        await api<void>(`/teacher/textbooks/${textbookId}/files/${createdId}`, { method: "DELETE" }).catch(() => undefined);
+        await api<void>(`/admin/textbooks/${textbookId}/files/${createdId}`, { method: "DELETE" }).catch(() => undefined);
         throw new Error(`Private upload failed (${uploaded.status})`);
       }
       updateLocal(file.name, "detecting chapters");
-      await api(`/teacher/textbooks/${textbookId}/files/${createdId}/complete`, { method: "POST" });
+      await api(`/admin/textbooks/${textbookId}/files/${createdId}/complete`, { method: "POST" });
       updateLocal(file.name, "review required");
       return true;
     } catch (caught) {
@@ -182,21 +308,23 @@ export default function TextbooksPage() {
     try {
       if (action === "delete") {
         if (!window.confirm(`Remove ${item.original_filename}? Finalized academic content is never deleted.`)) return;
-        await api<void>(`/teacher/textbooks/${textbookId}/files/${item.id}`, { method: "DELETE" });
+        await api<void>(`/admin/textbooks/${textbookId}/files/${item.id}`, { method: "DELETE" });
       } else if (action === "detect") {
         if (item.status === "ready" && !window.confirm(`Re-detect ${item.original_filename} and replace its current unused chapter index? This is blocked if the chapters have been used for generation.`)) return;
-        const detected = await api<{ file: TextbookFile }>(`/teacher/textbooks/${textbookId}/files/${item.id}/detect`, { method: "POST" });
+        const detected = await api<{ file: TextbookFile }>(`/admin/textbooks/${textbookId}/files/${item.id}/detect`, { method: "POST" });
         setReviews(current => ({ ...current, [item.id]: detected.file.detected_chapters.map(chapter => ({ ...chapter })) }));
+        if (item.status === "ready") setIndexRevision(current => current + 1);
       } else {
         const chapters = reviews[item.id] ?? [];
         if (!chapters.length) {
           setFileErrors(current => ({ ...current, [item.id]: "Add at least one chapter before finalizing." }));
           return;
         }
-        await api(`/teacher/textbooks/${textbookId}/files/${item.id}/finalize`, {
+        await api(`/admin/textbooks/${textbookId}/files/${item.id}/finalize`, {
           method: "POST",
           body: JSON.stringify({ chapters: chapters.map(({ code, title, page_start, page_end }) => ({ code, title, page_start, page_end })) }),
         });
+        setIndexRevision(current => current + 1);
         setSuccess(`${item.original_filename} was indexed and is available for question generation.`);
       }
       await loadFiles();
@@ -212,7 +340,7 @@ export default function TextbooksPage() {
   async function createCatalog(event: FormEvent) {
     event.preventDefault(); setError(""); setSuccess("");
     try {
-      const result = await api<{ textbook: ManagedTextbook; created: boolean }>("/teacher/textbooks/catalog", {
+      const result = await api<{ textbook: ManagedTextbook; created: boolean }>("/admin/textbooks/catalog", {
         method: "POST",
         body: JSON.stringify({
           board, state_code: board === "state" ? stateCode : null, class_level: classLevel,
@@ -242,7 +370,7 @@ export default function TextbooksPage() {
     event.preventDefault(); setError(""); setSuccess("");
     if (!textbookId) { setError("Select a textbook first."); return; }
     try {
-      const result = await api<{ term: Term; created: boolean }>(`/teacher/textbooks/${textbookId}/terms`, {
+      const result = await api<{ term: Term; created: boolean }>(`/admin/textbooks/${textbookId}/terms`, {
         method: "POST", body: JSON.stringify({ code: newTermCode, title: newTermTitle }),
       });
       const data = await api<{ items: Term[] }>(`/curriculum/terms?subject_id=${subjectId}`);
@@ -286,6 +414,13 @@ export default function TextbooksPage() {
         </form>
       </div>
     </details>
+
+    {selectedTextbook && <TextbookSettings
+      key={selectedTextbook.id}
+      book={selectedTextbook}
+      indexRevision={indexRevision}
+      onSaved={updated => setTextbooks(current => current.map(item => item.id === updated.id ? updated : item))}
+    />}
 
     <section className="card stack textbook-upload-card">
       <div><h2>2. Upload PDF files</h2><p className="muted">Choose all chapter PDFs for the selected term. Each file uploads and processes independently.</p></div>

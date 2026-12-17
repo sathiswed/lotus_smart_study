@@ -1,0 +1,17 @@
+.stack { display: grid; gap: 1.25rem; min-width: 0; }
+.stack > * { min-width: 0; }
+.filters { display: flex; flex-wrap: wrap; gap: 1rem; align-items: end; }
+.filters label { flex: 1 1 12rem; min-width: 0; }
+.pagination { display: flex; flex-wrap: wrap; gap: .65rem; justify-content: flex-end; align-items: center; margin-top: 1rem; }
+.pagination span { margin-right: auto; color: var(--muted); }
+.profile { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1.2rem; }
+.profile dt { color: var(--muted); font-size: .9rem; }
+.profile dd { margin: .2rem 0 0; overflow-wrap: anywhere; }
+.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 1rem; }
+.metrics dt { color: var(--muted); }
+.metrics dd { margin: .35rem 0 0; font-size: 1.8rem; font-weight: 750; color: var(--navy); }
+.tabs { display: flex; flex-wrap: wrap; gap: .5rem; }
+.tabs button[aria-pressed="true"] { background: var(--surface-blue); color: var(--primary-action); border-color: var(--primary); }
+.table { min-width: 760px; }
+.table td { vertical-align: top; }
+.feedback { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 28rem; }

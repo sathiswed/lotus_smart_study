@@ -7,9 +7,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from .dependencies import DB, Teacher
-from .enums import AttemptStatus, EvaluationStatus, ImageStatus, ResultStatus, TestStatus
+from .enums import AttemptStatus, EvaluationStatus, ImageStatus, ResultStatus, Role, TestStatus
 from .errors import APIError
 from .models import AnswerImage, Attempt, Curriculum, QuestionEvaluation, Result, StudentAnswer, StudentProfile, Subject, Test, TestQuestion, User
+from .ownership import lock_owned_students, student_owned_by
 from .schemas import EvaluationSaveIn
 from .storage import run_storage, storage
 
@@ -20,19 +21,58 @@ class ResultPublishIn(BaseModel):
     overall_comment: str | None = Field(default=None, max_length=4000)
 
 
-async def owned_attempt(db: DB, attempt_id: uuid.UUID, teacher_id: uuid.UUID) -> tuple[Attempt, Test]:
-    row = (await db.execute(select(Attempt, Test).join(Test, Test.id == Attempt.test_id).where(Attempt.id == attempt_id, Test.teacher_id == teacher_id))).first()
+async def owned_attempt(
+    db: DB, attempt_id: uuid.UUID, teacher_id: uuid.UUID, *, lock: bool = False
+) -> tuple[Attempt, Test]:
+    statement = (
+        select(Attempt, Test)
+        .join(Test, Test.id == Attempt.test_id)
+        .where(
+            Attempt.id == attempt_id,
+            Test.teacher_id == teacher_id,
+            student_owned_by(Attempt.student_id, teacher_id),
+        )
+    )
+    row = (await db.execute(statement)).first()
     if not row:
         raise APIError(404, "attempt_not_found", "Attempt not found")
-    return row[0], row[1]
+    attempt, test = row
+    if not lock:
+        return attempt, test
+
+    # Serialize writes with changes to roster ownership. Reload the attempt
+    # under its row lock so a concurrent result publication cannot be missed.
+    owned_ids = await lock_owned_students(db, [attempt.student_id], teacher_id)
+    if attempt.student_id not in owned_ids:
+        raise APIError(404, "attempt_not_found", "Attempt not found")
+    attempt = await db.scalar(
+        select(Attempt)
+        .where(Attempt.id == attempt_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if attempt is None:
+        raise APIError(404, "attempt_not_found", "Attempt not found")
+    return attempt, test
 
 
 @router.get("/dashboard")
 async def dashboard(db: DB, teacher: Teacher):
     total_tests = await db.scalar(select(func.count()).select_from(Test).where(Test.teacher_id == teacher.id)) or 0
     published_tests = await db.scalar(select(func.count()).select_from(Test).where(Test.teacher_id == teacher.id, Test.status == TestStatus.PUBLISHED)) or 0
-    submitted_attempts = await db.scalar(select(func.count()).select_from(Attempt).join(Test, Test.id == Attempt.test_id).where(Test.teacher_id == teacher.id, Attempt.status.in_([AttemptStatus.SUBMITTED, AttemptStatus.EVALUATION_IN_PROGRESS, AttemptStatus.EVALUATED, AttemptStatus.RESULT_PUBLISHED]))) or 0
-    pending = await db.scalar(select(func.count()).select_from(Attempt).join(Test, Test.id == Attempt.test_id).where(Test.teacher_id == teacher.id, Attempt.status.in_([AttemptStatus.SUBMITTED, AttemptStatus.EVALUATION_IN_PROGRESS]))) or 0
+    scoped_attempts = (
+        select(func.count())
+        .select_from(Attempt)
+        .join(Test, Test.id == Attempt.test_id)
+        .where(Test.teacher_id == teacher.id, student_owned_by(Attempt.student_id, teacher.id))
+    )
+    pending_statuses = [AttemptStatus.SUBMITTED, AttemptStatus.EVALUATION_IN_PROGRESS]
+    submitted_attempts = await db.scalar(
+        scoped_attempts.where(Attempt.status.in_([
+            *pending_statuses, AttemptStatus.EVALUATED, AttemptStatus.RESULT_PUBLISHED
+        ]))
+    ) or 0
+    pending = await db.scalar(scoped_attempts.where(Attempt.status.in_(pending_statuses))) or 0
     recent = (await db.execute(select(Test, Curriculum, Subject).join(Curriculum, Curriculum.id == Test.curriculum_id).join(Subject, Subject.id == Test.subject_id).where(Test.teacher_id == teacher.id).order_by(Test.created_at.desc()).limit(10))).all()
     return {"total_tests": total_tests, "published_tests": published_tests, "submitted_attempts": submitted_attempts, "pending_evaluation": pending, "recent_tests": [{"id": test.id, "title": test.title, "status": test.status, "total_marks": test.total_marks, "published_at": test.published_at, "board": curriculum.board, "state_code": curriculum.state_code, "class_level": curriculum.class_level, "subject_title": subject.title} for test, curriculum, subject in recent]}
 
@@ -42,6 +82,7 @@ async def evaluation_queue(db: DB, teacher: Teacher):
     rows = (await db.execute(
         select(Attempt, Test, User).join(Test, Test.id == Attempt.test_id).join(User, User.id == Attempt.student_id).where(
             Test.teacher_id == teacher.id,
+            student_owned_by(Attempt.student_id, teacher.id),
             Attempt.status.in_([AttemptStatus.SUBMITTED, AttemptStatus.EVALUATION_IN_PROGRESS, AttemptStatus.EVALUATED]),
         ).order_by(Attempt.submitted_at.asc())
     )).all()
@@ -56,9 +97,34 @@ async def test_history(
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ):
-    filters = [Test.teacher_id == teacher.id]
+    filters = [
+        Test.teacher_id == teacher.id,
+        student_owned_by(Attempt.student_id, teacher.id),
+    ]
+    student_payload = None
     if student_id is not None:
         filters.append(Attempt.student_id == student_id)
+        student_row = (
+            await db.execute(
+                select(User, StudentProfile)
+                .join(StudentProfile, StudentProfile.user_id == User.id)
+                .where(
+                    User.id == student_id,
+                    User.role == Role.STUDENT,
+                    student_owned_by(User.id, teacher.id),
+                )
+            )
+        ).first()
+        if student_row is None:
+            raise APIError(404, "student_not_found", "Student not found")
+        student_user, profile = student_row
+        student_payload = {
+            "id": student_user.id,
+            "name": student_user.name,
+            "login_identifier": student_user.login_identifier,
+            "school_name": profile.school_name,
+            "school_location": profile.school_location,
+        }
     total = int(
         await db.scalar(
             select(func.count())
@@ -127,25 +193,6 @@ async def test_history(
         )
     ).all() if attempt_ids else []
     evaluation_map = {attempt_id: (int(count), total_marks) for attempt_id, count, total_marks in evaluation_rows}
-    student_payload = None
-    if student_id is not None:
-        student_row = (
-            await db.execute(
-                select(User, StudentProfile)
-                .join(StudentProfile, StudentProfile.user_id == User.id)
-                .where(User.id == student_id)
-            )
-        ).first()
-        if student_row is None:
-            raise APIError(404, "student_not_found", "Student not found")
-        student_user, profile = student_row
-        student_payload = {
-            "id": student_user.id,
-            "name": student_user.name,
-            "login_identifier": student_user.login_identifier,
-            "school_name": profile.school_name,
-            "school_location": profile.school_location,
-        }
     items = []
     for attempt, test, student_user, result in rows:
         question_count = int(question_counts.get(test.id, 0))
@@ -201,10 +248,7 @@ async def get_answer_sheet(attempt_id: uuid.UUID, db: DB, teacher: Teacher):
 
 @router.put("/attempts/{attempt_id}/evaluations/{test_question_id}")
 async def save_evaluation(attempt_id: uuid.UUID, test_question_id: uuid.UUID, payload: EvaluationSaveIn, db: DB, teacher: Teacher):
-    attempt, test = await owned_attempt(db, attempt_id, teacher.id)
-    attempt = await db.scalar(
-        select(Attempt).where(Attempt.id == attempt.id).with_for_update()
-    )
+    attempt, test = await owned_attempt(db, attempt_id, teacher.id, lock=True)
     if attempt.status not in [AttemptStatus.SUBMITTED, AttemptStatus.EVALUATION_IN_PROGRESS]:
         raise APIError(409, "evaluation_locked", "This attempt cannot be evaluated")
     question = await db.scalar(select(TestQuestion).where(TestQuestion.id == test_question_id, TestQuestion.test_id == test.id))
@@ -243,8 +287,7 @@ async def save_evaluation(attempt_id: uuid.UUID, test_question_id: uuid.UUID, pa
 
 @router.post("/attempts/{attempt_id}/results/publish")
 async def publish_result(attempt_id: uuid.UUID, db: DB, teacher: Teacher, payload: ResultPublishIn | None = None):
-    attempt, test = await owned_attempt(db, attempt_id, teacher.id)
-    attempt = await db.scalar(select(Attempt).where(Attempt.id == attempt.id).with_for_update())
+    attempt, test = await owned_attempt(db, attempt_id, teacher.id, lock=True)
     existing = await db.scalar(select(Result).where(Result.attempt_id == attempt.id, Result.status == ResultStatus.PUBLISHED))
     if existing:
         return {"id": existing.id, "attempt_id": attempt.id, "awarded_total": existing.awarded_total, "max_total": existing.max_total, "percentage": existing.percentage, "overall_comment": existing.overall_comment, "published_at": existing.published_at}

@@ -435,3 +435,130 @@ Shared contracts are approved and Stages 1-10 may proceed for Class 8. Verified 
   textbook content, credentials, or student data is written to the new
   background boundary log.
 - No build, test, migration, server, provider call, or deployment was executed.
+
+### 2026-11-30 - LSS-01 multi-teacher database foundation
+
+- Added the Super Admin role label, teacher profiles, teacher–student links
+  and audit storage in forward migration `0008_multi_teacher_foundation`.
+- Added a profile backfill that leaves unknown fields null. The roster backfill
+  uses assignments and attempts and puts multi-teacher evidence into pending
+  review. Students without valid evidence receive no link.
+- Owner-run migration and roster review remain pending. Existing assessment
+  use cases UC-01 through UC-16 retain their current code paths. Registration,
+  admin access and roster authorization belong to later work.
+
+### 2026-11-30 - LSS-02 Super Admin authentication
+
+- Added exact-role Super Admin authorization and a protected identity endpoint
+  using the existing active-account and session checks.
+- Added an operator CLI that hashes an interactively entered password and
+  inserts an active Super Admin without modifying existing accounts.
+- Added role-aware login routing and a protected `/admin` landing page with
+  the shared workspace shell and logout. The existing UC-01–UC-16 paths retain
+  their teacher and student role requirements.
+- Operator provisioning and runtime verification remain pending. This change
+  uses the LSS-01 schema and adds no migration.
+
+### 2026-11-30 - LSS-03 single-teacher ownership
+
+- Added the guarded `0009_single_teacher_ownership` migration and legacy
+  roster review instructions.
+- Scoped teacher roster management, assignment, academic history, evaluation,
+  and student-related KPIs. Added Super Admin read endpoints and audited
+  ownership changes. Shared curriculum and generation workflows are retained.
+- Student history and results are preserved. Starting or continuing work now
+  requires an active roster link to the teacher who owns the test.
+- Owner-run migration, legacy reconciliation, and runtime verification are
+  pending. UC-01–UC-16 retain their workflows for authorized accounts.
+
+### 2026-11-30 - LSS-04 shared textbook management
+
+- Moved textbook management to the Super Admin workspace and enforced the
+  role on canonical and legacy routes. Teacher curriculum reads and
+  textbook-grounded generation remain available.
+- Added audited metadata and existing-topic settings. Deletion guards and
+  chapter locks protect indexed sources used by generation and questions.
+- Reuses LSS-01 audit storage. No schema change is required. Owner runtime
+  verification remains pending.
+
+### 2026-11-30 - LSS-05A onboarding security fixes
+
+- Student creation and reset now issue cryptographically random 16-character
+  temporary passwords. Existing hashes, roster checks, and session workflows
+  remain intact.
+- Request validation returns a generic, non-cacheable 422 without submitted
+  values or validator context. Owner runtime verification remains pending.
+
+### 2026-11-30 - LSS-06 and LSS-07 public teacher registration
+
+- Added opt-in public registration, catalog-backed configuration choices,
+  shared per-client throttling, and atomic creation of active teacher
+  accounts and profiles. No roster entries are created.
+- Added the signup UI and return to the standard login. Teacher, student,
+  and Super Admin sign-in flows continue through the existing auth service.
+- Reuses the LSS-01 profile and existing throttle tables. Owner enablement
+  and runtime verification remain pending.
+
+### 2026-11-30 - LSS-08 and LSS-09 Super Admin dashboard
+
+- Added a role-protected read API for current account totals, date-filtered
+  activity, registration and test trends, leaderboards, and recent teachers.
+- Added responsive admin navigation, dashboard filters, and charts.
+  Textbooks opens the existing manager. The sidebar labels unfinished admin
+  modules.
+- Uses the existing account, roster, and academic tables. No migration is
+  needed. Owner runtime verification remains pending.
+
+### 2026-12-02 - LSS-10 and LSS-11 Teacher Management
+
+- Extended existing Super Admin teacher APIs with paginated search, status/type
+  and registration filters, count/date sorting, safe profile fields, retained
+  login timestamps, and scoped aggregate KPIs.
+- Added read-only teacher student, test, submission and published-result
+  collections. Roster totals use active ownership links; academic history
+  remains attributed to the test creator. No account or academic mutations.
+- Added teacher directory/detail pages, Overview/Students/Tests/Submissions/
+  Results tabs, date filters, pagination, loading/error/empty states, and links
+  from platform leaderboards and recent registrations.
+- Dependencies: existing Super Admin authorization, teacher profile and
+  single-owner roster foundations, dashboard reporting date conventions.
+  No new migration. Existing 16 academic use cases remain unchanged.
+- Static source review only. Owner must verify runtime queries, role denial,
+  date boundaries, responsive rendering and pagination manually.
+
+### 2026-12-03 - LSS-12 and LSS-13 account controls and global students
+
+- Completed audited Super Admin teacher status controls with confirmation,
+  deactivation reason, stale-status protection and transactional session revocation.
+- Added generation account checks at claim, provider attempts and locked final
+  save; failed generation rolls back pending writes before recording failure.
+- Extended the existing global student list/detail APIs and added paginated
+  read-only academic history; added Students navigation, global KPIs, filters,
+  profile/history UI and confirmed audited ownership assignment/transfers.
+- Preserved all 16 academic use cases, student credentials and history. Teacher
+  deactivation leaves student accounts/roster links intact. Transfers retain
+  existing single-owner access semantics and do not move historical tests.
+- Reused existing role/status/session/audit/ownership schema. No migration or
+  configuration additions. Partial subagent work was inspected and integrated.
+- Static inspection only; builds, tests and migrations were not run. Runtime
+  concurrency, authorization, audit, pagination and student-access checks are
+  left to the owner using MANUAL_SETUP.md.
+
+### 2026-12-16 - LSS-14 and LSS-15 academic and AI usage monitoring
+
+- Completed Super Admin test directory with filters, aggregate KPIs and
+  paginated submissions; added read-only snapshot/answer/evaluation/result
+  views and authorized private image previews. Teacher/student detail links
+  and both admin navigation entries are enabled.
+- Completed per-provider-attempt usage capture for batches, retries and
+  regeneration, nullable measurements, configured cost estimates and unique
+  operation/attempt attribution. Validation outcomes update the same ledger row.
+- Added platform/teacher usage UI, provider/model breakdown, coverage labels,
+  token/cost trends, request trends and teacher ranking using IST date scopes.
+- Dependencies: migration 0010 after 0009; operator pricing configuration for
+  cost estimates. Historical tokens/costs remain unavailable. No billing or
+  restrictions introduced; all existing 16 assessment use cases are preserved.
+- Integrated partial prior-session outputs and completed missing AI usage UI.
+  Static review addressed telemetry-cost error isolation and bounded trends.
+  Builds, tests and migrations were not run. Owner runtime verification remains
+  pending as described in MANUAL_SETUP.md.

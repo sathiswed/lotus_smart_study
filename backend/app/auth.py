@@ -71,7 +71,8 @@ async def login(payload: LoginIn, response: Response, db: DB):
         # lock. This avoids opposite row-lock ordering between simultaneous
         # failures for different identifiers.
         try:
-            await db.execute(delete(LoginThrottle).where(LoginThrottle.updated_at < now - (window * 2)))
+            cutoff = now - timedelta(seconds=settings.auth_throttle_retention_seconds)
+            await db.execute(delete(LoginThrottle).where(LoginThrottle.updated_at < cutoff))
             await db.commit()
         except Exception:
             await db.rollback()

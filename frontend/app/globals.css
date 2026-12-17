@@ -160,6 +160,19 @@ p { overflow-wrap: anywhere; }
 .login-form { margin-top: 1.45rem; }
 .login-form button { width: 100%; margin-top: .25rem; }
 .login-footnote { margin: 1.4rem 0 0; color: var(--muted); font-size: .78rem; text-align: center; }
+.teacher-register-link { width: 100%; margin-top: .75rem; }
+.registration-card {
+  width: min(1120px, 100%);
+  grid-template-columns: minmax(200px, 1fr) minmax(0, 3fr);
+}
+.registration-brand { align-items: start; padding-top: clamp(2rem, 5vw, 3.5rem); }
+.registration-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; }
+.registration-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: .55rem; }
+.registration-options .option { overflow-wrap: anywhere; }
+.registration-form fieldset { display: grid; }
+.registration-form fieldset button.registration-password-toggle { width: auto; justify-self: start; }
+.registration-password-rule { margin: 0; }
+.registration-sign-in { text-align: center; }
 
 .stack { display: grid; gap: 1rem; }
 .grid { display: grid; gap: 1rem; min-width: 0; }
@@ -290,9 +303,11 @@ dialog { max-width: min(620px, calc(100vw - 2rem)); border: 1px solid var(--bord
   .page-header { display: block; }
   .page-header > .button, .page-header > button, .page-header > .pill { margin-top: .75rem; }
   .login-card { grid-template-columns: 1fr; width: min(480px, 100%); }
+  .registration-card { width: min(620px, 100%); }
   .login-brand { min-height: auto; padding: 1rem 1.5rem; border-right: 0; border-bottom: 1px solid #d9ebf7; }
   .login-logo { width: 190px; }
   .login-content { padding: 1.7rem; }
+  .registration-fields { grid-template-columns: 1fr; }
   .list-row { align-items: flex-start; flex-direction: column; }
   .list-row .actions, .list-row .button { width: 100%; }
   .question-card { padding: .9rem; }

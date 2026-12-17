@@ -4,6 +4,7 @@ from enum import StrEnum
 class Role(StrEnum):
     TEACHER = "teacher"
     STUDENT = "student"
+    SUPER_ADMIN = "super_admin"
 
 
 class UserStatus(StrEnum):

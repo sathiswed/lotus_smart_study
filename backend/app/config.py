@@ -1,7 +1,14 @@
 from functools import lru_cache
 
-from pydantic import Field, model_validator
+from pydantic import BaseModel, Field, model_validator
+from decimal import Decimal
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ModelPricing(BaseModel):
+    input: Decimal = Field(ge=0, allow_inf_nan=False)
+    output: Decimal = Field(ge=0, allow_inf_nan=False)
+    cached_input: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class Settings(BaseSettings):
@@ -19,6 +26,9 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     login_max_failures: int = 5
     login_failure_window_seconds: int = 300
+    teacher_registration_enabled: bool = False
+    teacher_registration_max_attempts: int = Field(default=5, ge=1)
+    teacher_registration_window_seconds: int = Field(default=900, ge=1)
 
     short_answer_max_chars: int = 4000
     image_max_bytes: int = 10 * 1024 * 1024
@@ -36,6 +46,7 @@ class Settings(BaseSettings):
     s3_signed_url_seconds: int = 900
 
     llm_provider: str = "openai"
+    ai_model_pricing: dict[str, ModelPricing] = Field(default_factory=dict)
     openai_api_key: str | None = None
     openai_model: str = "gpt-5-mini"
     openai_base_url: str | None = None
@@ -73,6 +84,10 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.environment.lower() == "production"
+
+    @property
+    def auth_throttle_retention_seconds(self) -> int:
+        return 2 * max(self.login_failure_window_seconds, self.teacher_registration_window_seconds)
 
 
 @lru_cache

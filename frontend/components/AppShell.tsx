@@ -4,15 +4,15 @@ import Image from "next/image";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useAuth } from "./AuthProvider";
+import type { Role } from "@/lib/types";
 
 type IconName = "dashboard" | "spark" | "check" | "users" | "books" | "lock" | "history";
 type NavItem = { href: string; label: string; icon: IconName };
 
-const nav: Record<"teacher" | "student", readonly NavItem[]> = {
+const nav: Record<Role, readonly NavItem[]> = {
   teacher: [
     { href: "/teacher", label: "Dashboard", icon: "dashboard" },
     { href: "/teacher/generate", label: "Question & Test Generation", icon: "spark" },
-    { href: "/teacher/textbooks", label: "Textbooks", icon: "books" },
     { href: "/teacher/tests", label: "Tests", icon: "check" },
     { href: "/teacher/evaluations", label: "Evaluations", icon: "check" },
     { href: "/teacher/history", label: "Test History", icon: "history" },
@@ -23,6 +23,16 @@ const nav: Record<"teacher" | "student", readonly NavItem[]> = {
     { href: "/student/history", label: "My Test History", icon: "history" },
     { href: "/student/change-password", label: "Change password", icon: "lock" },
   ],
+  super_admin: [
+    { href: "/admin", label: "Overview", icon: "dashboard" },
+    { href: "/admin/textbooks", label: "Textbooks", icon: "books" },
+  ],
+};
+
+const workspaceLabels: Record<Role, string> = {
+  teacher: "Teacher workspace",
+  student: "Student workspace",
+  super_admin: "Super Admin workspace",
 };
 
 function NavIcon({ name }: { name: IconName }) {
@@ -39,17 +49,18 @@ function NavIcon({ name }: { name: IconName }) {
 }
 
 function isActive(pathname: string, href: string) {
-  if (href === "/teacher" || href === "/student") return pathname === href;
+  if (href === "/teacher" || href === "/student" || href === "/admin") return pathname === href;
   if (href === "/teacher/generate") return pathname.startsWith("/teacher/generate") || pathname.startsWith("/teacher/batches");
   return pathname.startsWith(href);
 }
 
-export function AppShell({ role, children }: { role: "teacher" | "student"; children: React.ReactNode }) {
+export function AppShell({ role, children }: { role: Role; children: React.ReactNode }) {
   const { user, logout } = useAuth();
   const pathname = usePathname();
   const passwordChangeRequired = role === "student" && Boolean(user?.must_change_password);
   const links = passwordChangeRequired ? nav.student.filter(item => item.href === "/student/change-password") : nav[role];
-  const brandHref = passwordChangeRequired ? "/student/change-password" : `/${role}`;
+  const workspaceLabel = workspaceLabels[role];
+  const brandHref = passwordChangeRequired ? "/student/change-password" : links[0].href;
 
   return <div className="app-shell">
     <header className="topbar">
@@ -58,14 +69,14 @@ export function AppShell({ role, children }: { role: "teacher" | "student"; chil
       </Link>
       <div className="account-menu">
         <span className="account-avatar" aria-hidden="true">{user?.name?.charAt(0).toUpperCase()}</span>
-        <span className="account-copy"><strong>{user?.name}</strong><small>{role === "teacher" ? "Teacher workspace" : "Student workspace"}</small></span>
+        <span className="account-copy"><strong>{user?.name}</strong><small>{workspaceLabel}</small></span>
         <button className="link-button" onClick={() => void logout()}>Log out</button>
       </div>
     </header>
-    <nav className="nav-tabs" aria-label={`${role} navigation`}>
+    <nav className="nav-tabs" aria-label={workspaceLabel}>
       <p className="nav-label">Workspace</p>
       {links.map(item => <Link key={item.href} className={isActive(pathname, item.href) ? "active" : ""} href={item.href}><NavIcon name={item.icon} /><span>{item.label}</span></Link>)}
-      <div className="nav-footer"><strong>Curriculum-grounded learning</strong><span>Classes 8-12</span></div>
+      {role !== "super_admin" && <div className="nav-footer"><strong>Curriculum-grounded learning</strong><span>Classes 8-12</span></div>}
     </nav>
     <main className="page">{children}</main>
   </div>;

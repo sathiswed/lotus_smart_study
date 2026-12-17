@@ -129,7 +129,7 @@ export default function StudentsPage() {
   }
 
   return <>
-    <div className="page-header"><div><p className="eyebrow">Teacher administration</p><h1>Students</h1><p className="muted">Manage student curriculum eligibility and access without deleting academic history.</p></div><button onClick={openCreate}>Add student</button></div>
+    <div className="page-header"><div><p className="eyebrow">Teacher administration</p><h1>Students</h1><p className="muted">Add students to your private roster and manage their access.</p></div><button onClick={openCreate}>Add student</button></div>
     {error && <Notice kind="error">{error}</Notice>}{success && <Notice kind="success">{success}</Notice>}
     <section className="card student-toolbar"><form className="student-search" onSubmit={submitSearch}>
       <label>Search<input value={searchInput} onChange={event => setSearchInput(event.target.value)} placeholder="Name, email or login ID" /></label>
@@ -138,7 +138,7 @@ export default function StudentsPage() {
     </form></section>
     <section className="card" style={{ marginTop: "1rem" }}>
       {loading && items !== null && <p className="muted" aria-live="polite">Refreshing students...</p>}
-      {loading && items === null ? <Spinner label="Loading students..." /> : !items?.length ? <Empty>No students match the current filters.</Empty> : <div className="table-wrap"><table>
+      {loading && items === null ? <Spinner label="Loading students..." /> : !items?.length ? <Empty>No students in your roster match the current filters.</Empty> : <div className="table-wrap"><table>
         <thead><tr><th>Name</th><th>Login ID</th><th>Class</th><th>School</th><th>Status</th><th>Created date</th><th>Actions</th></tr></thead>
         <tbody>{items.map(student => <tr key={student.id}><td><strong>{student.name}</strong>{student.mobile && <small className="student-contact">{student.mobile}</small>}</td><td><code>{student.login_identifier}</code>{!usesEmailLogin(student) && <small className="student-contact legacy-login">Legacy login - email required when editing</small>}</td><td>{student.board === "state" ? `State (${student.state_code})` : student.board.toUpperCase()} · Class {student.class_level}</td><td>{student.school_name || <span className="muted">Not provided</span>}{student.school_location && <small className="student-contact">{student.school_location}</small>}</td><td><Pill>{student.status}</Pill></td><td>{new Date(student.created_at).toLocaleDateString()}</td><td><div className="actions"><button className="secondary" disabled={actionId === student.id} onClick={() => void openEdit(student)}>Edit</button><Link className="button secondary" href={`/teacher/history?student_id=${student.id}`}>Test history</Link><button className="secondary" disabled={actionId === student.id} onClick={() => void resetPassword(student)}>Reset password</button><button className={student.status === "active" ? "danger" : "secondary"} disabled={actionId === student.id} onClick={() => void changeStatus(student)}>{student.status === "active" ? "Deactivate" : "Activate"}</button></div></td></tr>)}</tbody>
       </table></div>}

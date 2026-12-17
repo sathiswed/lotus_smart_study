@@ -14,16 +14,21 @@ teacher/student routes share the same responsive navigation and controls.
 3. Ensure the FastAPI CORS configuration allows the frontend origin with credentials.
 4. The owner may then run lint/build/dev commands as part of manual verification. Codex intentionally did not run them.
 
-Authentication uses the backend's HTTP-only `lotus_session` cookie. The browser API client always sends credentials. Teacher reference answers appear only in teacher review/evaluation routes and are absent from all student types and screens.
+Authentication uses the backend's HTTP-only `lotus_session` cookie. The browser API client always sends credentials. Teacher reference answers appear in authorized teacher review/evaluation and Super Admin monitoring routes and are absent from all student types and screens.
 
 New students use their normalized email address as the login ID. Initial and teacher-reset passwords are temporary; the frontend confines those students to the password-change route until they choose a secure replacement. Legacy students keep their existing login identifier until a teacher supplies an email while editing the record.
 
 ## Implemented routes
 
-- `/`: teacher/student login.
+- `/`: teacher, student, and Super Admin login.
+- `/admin`: platform dashboard with current account totals and filtered activity.
+- `/admin/tests`: filtered academic KPIs and paginated test directory.
+- `/admin/tests/[id]`: read-only test snapshots and paginated submissions.
+- `/admin/tests/[id]/submissions/[attemptId]`: submitted answers, private image previews, manual evaluations and results.
+- `/admin/ai-usage`: recorded provider attempts, nullable token/cost estimates, teacher/model breakdowns and IST daily/weekly/monthly trends.
 - `/teacher`: KPI dashboard.
 - `/teacher/generate`: Board/Class/Subject/Textbook/Chapter generation configuration.
-- `/teacher/textbooks`: private textbook upload and processing availability.
+- `/admin/textbooks`: Super Admin workspace for private textbook uploads and indexing.
 - `/teacher/batches/[id]`: edit, regenerate, approve/reject, and direct assignment.
 - `/teacher/tests/[id]`: review and immutable publication.
 - `/teacher/evaluations` and `/teacher/evaluations/[id]`: manual marking and result publication.

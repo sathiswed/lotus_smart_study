@@ -63,5 +63,12 @@ async def student(user: CurrentUser) -> User:
     return user
 
 
+async def super_admin(user: CurrentUser) -> User:
+    if user.role != Role.SUPER_ADMIN:
+        raise APIError(403, "super_admin_required", "Super Admin access is required")
+    return user
+
+
 Teacher = Annotated[User, Depends(teacher)]
 Student = Annotated[User, Depends(student)]
+SuperAdmin = Annotated[User, Depends(super_admin)]

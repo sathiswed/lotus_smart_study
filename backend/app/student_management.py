@@ -12,8 +12,9 @@ from sqlalchemy.exc import IntegrityError
 from .dependencies import DB, Teacher
 from .enums import Role, UserStatus
 from .errors import APIError
-from .models import Curriculum, Session, StudentProfile, User
-from .security import hash_password
+from .models import Curriculum, Session, StudentProfile, TeacherStudent, User
+from .ownership import lock_owned_students, student_owned_by
+from .security import generate_temporary_password, hash_password
 
 
 router = APIRouter(prefix="/teacher/students", tags=["student-management"])
@@ -142,11 +143,6 @@ def _student_payload(user: User, profile: StudentProfile, curriculum: Curriculum
     }
 
 
-def _temporary_password(name: str) -> str:
-    first_name = _clean_name(name).split()[0].casefold()
-    return f"{first_name}123A#"
-
-
 async def _email_in_use(
     db: DB, email: str, *, excluding_user_id: uuid.UUID | None = None
 ) -> bool:
@@ -169,21 +165,27 @@ def _email_conflict() -> APIError:
     return APIError(
         409,
         "student_email_conflict",
-        "A user with this email address already exists",
+        "This email cannot be used for this student account",
     )
 
 
 async def _student_row(
-    db: DB, student_id: uuid.UUID, *, lock: bool = False
+    db: DB, student_id: uuid.UUID, teacher_id: uuid.UUID, *, lock: bool = False
 ) -> tuple[User, StudentProfile, Curriculum]:
+    if lock and student_id not in await lock_owned_students(db, [student_id], teacher_id):
+        raise APIError(404, "student_not_found", "Student not found")
     statement = (
         select(User, StudentProfile, Curriculum)
         .join(StudentProfile, StudentProfile.user_id == User.id)
         .join(Curriculum, Curriculum.id == StudentProfile.curriculum_id)
-        .where(User.id == student_id, User.role == Role.STUDENT)
+        .where(
+            User.id == student_id,
+            User.role == Role.STUDENT,
+            student_owned_by(User.id, teacher_id),
+        )
     )
     if lock:
-        statement = statement.with_for_update()
+        statement = statement.with_for_update(of=(User, StudentProfile))
     row = (await db.execute(statement)).first()
     if row is None:
         raise APIError(404, "student_not_found", "Student not found")
@@ -215,13 +217,13 @@ async def _revoke_sessions(db: DB, student_id: uuid.UUID, now: datetime) -> None
 @router.get("")
 async def list_students(
     db: DB,
-    _: Teacher,
+    teacher: Teacher,
     search: str | None = Query(default=None, max_length=200),
     status_filter: UserStatus | None = Query(default=None, alias="status"),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ):
-    filters = [User.role == Role.STUDENT]
+    filters = [User.role == Role.STUDENT, student_owned_by(User.id, teacher.id)]
     if status_filter is not None:
         filters.append(User.status == status_filter)
     if search and search.strip():
@@ -263,12 +265,12 @@ async def list_students(
 
 @router.post("", status_code=201)
 async def create_student(
-    payload: StudentCreateIn, response: Response, db: DB, _: Teacher
+    payload: StudentCreateIn, response: Response, db: DB, teacher: Teacher
 ):
     if await _email_in_use(db, payload.email):
         raise _email_conflict()
     curriculum = await _resolve_curriculum(db, payload.curriculum_id, payload.class_level)
-    temporary_password = _temporary_password(payload.name)
+    temporary_password = generate_temporary_password()
     password_hash = hash_password(temporary_password)
     user = User(
         name=payload.name,
@@ -292,6 +294,12 @@ async def create_student(
                 school_location=payload.school_location,
             )
             db.add(profile)
+            db.add(TeacherStudent(
+                teacher_id=teacher.id,
+                student_id=user.id,
+                status="active",
+                provenance="teacher_created",
+            ))
             await db.flush()
     except IntegrityError:
         await db.rollback()
@@ -307,16 +315,16 @@ async def create_student(
 
 
 @router.get("/{student_id}")
-async def get_student(student_id: uuid.UUID, db: DB, _: Teacher):
-    user, profile, curriculum = await _student_row(db, student_id)
+async def get_student(student_id: uuid.UUID, db: DB, teacher: Teacher):
+    user, profile, curriculum = await _student_row(db, student_id, teacher.id)
     return {"student": _student_payload(user, profile, curriculum)}
 
 
 @router.patch("/{student_id}")
 async def update_student(
-    student_id: uuid.UUID, payload: StudentUpdateIn, db: DB, _: Teacher
+    student_id: uuid.UUID, payload: StudentUpdateIn, db: DB, teacher: Teacher
 ):
-    user, profile, curriculum = await _student_row(db, student_id, lock=True)
+    user, profile, curriculum = await _student_row(db, student_id, teacher.id, lock=True)
     changes = payload.model_dump(exclude_unset=True)
     is_email_login = (
         profile.email is not None
@@ -369,8 +377,8 @@ async def update_student(
 
 
 @router.post("/{student_id}/activate")
-async def activate_student(student_id: uuid.UUID, db: DB, _: Teacher):
-    user, profile, curriculum = await _student_row(db, student_id, lock=True)
+async def activate_student(student_id: uuid.UUID, db: DB, teacher: Teacher):
+    user, profile, curriculum = await _student_row(db, student_id, teacher.id, lock=True)
     user.status = UserStatus.ACTIVE
     user.updated_at = datetime.now(UTC)
     await db.commit()
@@ -379,8 +387,8 @@ async def activate_student(student_id: uuid.UUID, db: DB, _: Teacher):
 
 
 @router.post("/{student_id}/deactivate")
-async def deactivate_student(student_id: uuid.UUID, db: DB, _: Teacher):
-    user, profile, curriculum = await _student_row(db, student_id, lock=True)
+async def deactivate_student(student_id: uuid.UUID, db: DB, teacher: Teacher):
+    user, profile, curriculum = await _student_row(db, student_id, teacher.id, lock=True)
     now = datetime.now(UTC)
     user.status = UserStatus.INACTIVE
     user.updated_at = now
@@ -392,10 +400,10 @@ async def deactivate_student(student_id: uuid.UUID, db: DB, _: Teacher):
 
 @router.post("/{student_id}/reset-password")
 async def reset_student_password(
-    student_id: uuid.UUID, response: Response, db: DB, _: Teacher
+    student_id: uuid.UUID, response: Response, db: DB, teacher: Teacher
 ):
-    user, profile, curriculum = await _student_row(db, student_id, lock=True)
-    temporary_password = _temporary_password(user.name)
+    user, profile, curriculum = await _student_row(db, student_id, teacher.id, lock=True)
+    temporary_password = generate_temporary_password()
     now = datetime.now(UTC)
     user.password_hash = hash_password(temporary_password)
     user.must_change_password = True

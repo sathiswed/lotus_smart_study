@@ -2,7 +2,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import auth, curriculum, student_api, student_management, teacher_api, tests_api, textbook_management
+from . import admin_api, auth, curriculum, student_api, student_management, teacher_api, teacher_registration, tests_api, textbook_management
 from .config import get_settings
 from .errors import install_error_handlers
 
@@ -28,12 +28,19 @@ async def enforce_origin(request: Request, call_next):
     return await call_next(request)
 
 app.include_router(auth.router, prefix=settings.api_prefix)
+app.include_router(teacher_registration.router, prefix=settings.api_prefix)
+app.include_router(admin_api.router, prefix=settings.api_prefix)
 app.include_router(curriculum.router, prefix=settings.api_prefix)
 app.include_router(tests_api.router, prefix=settings.api_prefix)
 app.include_router(student_api.router, prefix=settings.api_prefix)
 app.include_router(teacher_api.router, prefix=settings.api_prefix)
 app.include_router(student_management.router, prefix=settings.api_prefix)
-app.include_router(textbook_management.router, prefix=settings.api_prefix)
+app.include_router(textbook_management.router, prefix=f"{settings.api_prefix}/admin")
+app.include_router(
+    textbook_management.router,
+    prefix=f"{settings.api_prefix}/teacher",
+    include_in_schema=False,
+)
 
 # Keep database/bootstrap tooling usable if optional provider dependencies are
 # intentionally omitted from an operator-only environment.

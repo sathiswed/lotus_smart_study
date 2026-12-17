@@ -34,19 +34,22 @@ Approved: 2026-10-31
 | D-015 | Immutable publication snapshots | Publishing copies complete student-facing question content and teacher-only reference content into ordered test-question snapshots. |
 | D-016 | One attempt per assigned student per test | A uniqueness constraint and idempotent start/submit behavior enforce submit-once workflow. |
 | D-017 | Server-backed optimistic autosave | Student answers and teacher evaluations use versioned idempotent updates; submitted answers are immutable. |
-| D-018 | Teacher-managed textbook ingestion inside the existing workspace | No separate Admin portal. Teachers may upload and approve curriculum sources; exact scope, private storage, and server-side validation remain mandatory. |
+| D-018 | Super Admin manages shared textbook ingestion | Teachers retain read-only curriculum access for generation. Super Admin manages uploads, editing and source approval through the same guard on canonical and legacy routes. |
 | D-019 | Versioned API and consistent errors | Use `/api/v1`, UUIDs, UTC timestamps, and `{error: {code, message, details?}}`. |
 | D-020 | Forward-only migrations | Migration files are created but must not be executed by Codex. |
 | D-021 | Generated case-study items default to 5 marks | The PRD defines a case-study count but no separate marks input. Five marks is an editable generation default; the teacher may change it during Draft review before approval/publication. |
 | D-022 | The teacher manages student accounts inside the existing teacher workspace | Reuse local `users`, `student_profiles`, password hashing, sessions, and role authorization. Store curriculum eligibility on the profile; use activation/deactivation instead of deletion. This is not a separate Admin portal or academic-year system. |
-| D-023 | New student login IDs are normalized, unique email addresses | New and teacher-reset passwords use lowercase first name plus `123A#` and are temporary. Students must replace them with a policy-compliant password before accessing curriculum, tests, uploads, or results. Existing accounts retain their credentials until a teacher supplies an email during edit; no migration invents email data or overwrites a password. Email changes, resets, deactivation, and self-service password changes revoke active sessions. |
+| D-023 | New student login IDs are normalized, unique email addresses | Creation and reset issue random 16-character temporary passwords. Students must replace them with a policy-compliant password before accessing curriculum, tests, uploads, or results. Existing passwords remain valid until changed or reset. Email changes, resets, deactivation, and self-service password changes revoke active sessions. |
 | D-024 | Normalize curriculum ownership without replacing historical IDs | `curricula -> subjects -> textbooks -> chapters/source chunks` is the authoritative ancestry. Existing Class 8 records are backfilled to fixed curriculum, subject, and textbook IDs; tests retain immutable scope labels. |
 | D-025 | State Boards require a normalized state/curriculum identifier | A generic `state` board value is never sufficient by itself, preventing textbooks from unrelated State Boards from sharing a scope. |
-| D-026 | Textbook upload and generation readiness are separate states | Teacher PDF upload is private and verified. Generation is enabled only after approved extraction/indexing marks the book Ready and produces exact-book chapter chunks; no automatic chapter invention is allowed. |
+| D-026 | Textbook upload and generation readiness are separate states | Admin PDF upload is private and verified. Generation is enabled only after approved extraction/indexing marks the book Ready and produces exact-book chapter chunks; no automatic chapter invention is allowed. |
 | D-027 | Question patterns are per generation batch | Counts and marks for supported types are stored with each batch instead of enforcing one syllabus-wide distribution. Style is framing only unless an approved pattern corpus exists. |
-| D-028 | PDF chapter detection requires teacher approval | Each uploaded PDF is verified and processed independently. Chapter candidates come only from extracted PDF content, never filenames. A teacher may correct numbers, titles, and page ranges before a transaction creates chapters/source chunks. Checksum, source lineage, and scoped uniqueness make retries idempotent. A Ready source index is replaceable only while none of its chapters has been used for generation or configured with topics; academic records are never rewritten. |
+| D-028 | PDF chapter detection requires Super Admin approval | Each uploaded PDF is verified and processed independently. Chapter candidates come only from extracted PDF content, never filenames. Super Admin may correct numbers, titles, and page ranges before a transaction creates chapters/source chunks. Checksum, source lineage, and scoped uniqueness make retries idempotent. A Ready source index is replaceable only while none of its chapters has been used for generation or configured with topics; academic records are never rewritten. |
 | D-029 | Academic history is permanent and assignments are additive | Attempts, submitted answers, evaluations, marks, and published results remain in PostgreSQL unless an explicit future deletion policy is approved. Assigning an existing test adds eligible students without removing prior assignments or changing history. |
 | D-030 | School details are optional profile metadata | School name and location may be added or edited without changing the student's identity, login credentials, curriculum history, assignments, attempts, or results. Existing profiles remain valid with null values. |
+| D-031 | Historical assignments and attempts provide roster evidence | LSS-01 records a single evidenced teacher as active, multiple evidenced teachers as pending review, and zero evidenced teachers as unassigned. Roster records confer no account-management authority in this release. |
+| D-032 | Each student has one active roster owner at most | LSS-03 requires reviewed legacy mappings before enforcing one row per student. Only Super Admin may confirm or transfer ownership. Teacher academic reads and writes require the current active roster link and ownership of the test. Students retain their own submitted history and published results. |
+| D-033 | Public teacher registration is opt-in and activates immediately | The feature starts disabled. When enabled, it creates an active teacher and profile with an empty roster. The existing login flow issues sessions. Registration does not verify email ownership. |
 
 ## Approved lifecycle rules
 
@@ -96,7 +99,40 @@ These do not block source implementation, but must be supplied before the releva
   ranges for every uploaded PDF. Detection is deliberately not treated as
   authoritative; only approval creates indexed chapter/source records.
 
+## LSS-10 / LSS-11 teacher reporting
+
+- Super Admin teacher reporting is read-only and reuses existing teacher endpoints.
+- Registration filters and activity reporting use inclusive Asia/Kolkata calendar dates, matching the platform dashboard. Current roster counts remain independent of activity dates.
+- Latest login is derived from the newest retained session creation timestamp. It may be unavailable if session records have been removed. Last activity is unavailable because requests are not tracked; this change does not introduce tracking or invent timestamps.
+- Academic history is attributed to the teacher who owns the test, preserving historical attribution after any administrative student ownership change. Current student lists use existing roster relationships.
+- No new schema, activation controls, transfers, or academic mutations are introduced.
+
 ## Default operational values
+
+### LSS-14 / LSS-15 reporting boundaries
+
+- Academic monitoring is Super Admin-only and read-only. It reads frozen test
+  questions, submitted answers, teacher evaluations and results without
+  granting Super Admin teacher mutation permissions.
+- AI usage records individual provider attempts, including retries and
+  regeneration. An operation identifier groups attempts without adding a
+  second charge/count for the enclosing operation.
+- Historical provider/model metadata cannot reconstruct historical token
+  consumption, durations or costs. No synthetic usage backfill is performed.
+- Costs are estimates in USD from operator-configured per-model prices; they
+  are not billing records. Unconfigured pricing or absent provider token data
+  remains unavailable, with coverage reported alongside known totals.
+- Existing student/teacher dashboards, tenant ownership and academic grading
+  remain unchanged. No billing, payment or usage-limiting behavior is added.
+
+LSS-12/LSS-13 uses existing user status and audit events without schema changes.
+Status transitions revoke sessions on both activation and deactivation. Generation
+claims and final saves serialize with account changes, without holding an account
+lock during provider calls. External provider work already sent cannot be cancelled
+by this change; inactive-teacher output is rejected before persistence. Teacher
+deactivation leaves ownership links intact so student access continues. Global
+unassigned counts include pending/inactive relationships, but not active links to
+deactivated teachers. Ownership transfers retain existing historical attribution.
 
 Defaults are environment-configurable and documented in `.env.example`:
 

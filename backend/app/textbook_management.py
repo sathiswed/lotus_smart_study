@@ -8,23 +8,34 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Response
-from pydantic import BaseModel, Field, field_validator, model_validator
+from fastapi import APIRouter, Depends, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 
 from .config import get_settings
-from .dependencies import DB, Teacher
+from .dependencies import DB, SuperAdmin, super_admin
 from .errors import APIError
 from .generation.ingestion import build_page_chunks, detect_pdf_chapters, extract_pdf_pages
 from .models import (
-    Chapter, Curriculum, GenerationBatch, Question, SourceChunk, SourceDocument,
+    AdminAuditEvent, Chapter, Curriculum, GenerationBatch, Question, SourceChunk, SourceDocument,
     Subject, Term, Textbook, TextbookFile, Topic,
 )
 from .storage import run_storage, storage
 
-router = APIRouter(prefix="/teacher/textbooks", tags=["textbook-management"])
+router = APIRouter(prefix="/textbooks", tags=["textbook-management"], dependencies=[Depends(super_admin)])
 logger = logging.getLogger(__name__)
+
+
+async def _commit_action(
+    db: DB, actor_id: uuid.UUID, action: str, textbook_id: uuid.UUID, **metadata
+) -> None:
+    db.add(AdminAuditEvent(
+        actor_id=actor_id,
+        action=action,
+        event_metadata={"textbook_id": str(textbook_id), **metadata},
+    ))
+    await db.commit()
 
 
 def _normalized_code(value: str) -> str:
@@ -170,8 +181,22 @@ class FinalizeTextbookFileIn(BaseModel):
     chapters: list[ChapterApprovalIn] = Field(min_length=1, max_length=100)
 
 
+class TextbookMetadataIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    title: str = Field(min_length=1, max_length=255)
+    academic_year: str | None = Field(default=None, max_length=40)
+    edition: str = Field(min_length=1, max_length=80)
+
+
+class TopicSettingsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_enabled: bool
+
+
 @router.get("")
-async def list_managed_textbooks(db: DB, _: Teacher):
+async def list_managed_textbooks(db: DB, _: SuperAdmin):
     rows = (
         await db.execute(
             select(Textbook, Subject, Curriculum, func.count(SourceChunk.id))
@@ -187,7 +212,7 @@ async def list_managed_textbooks(db: DB, _: Teacher):
 
 
 @router.post("/upload-url", status_code=201)
-async def create_textbook_upload(payload: TextbookUploadIn, response: Response, db: DB, teacher: Teacher):
+async def create_textbook_upload(payload: TextbookUploadIn, response: Response, db: DB, admin: SuperAdmin):
     settings = get_settings()
     if payload.byte_size > settings.textbook_max_bytes:
         raise APIError(422, "textbook_too_large", "Textbook exceeds the configured size limit")
@@ -231,13 +256,13 @@ async def create_textbook_upload(payload: TextbookUploadIn, response: Response, 
         edition=payload.edition,
         object_key=object_key,
         processing_status="pending_upload",
-        created_by=teacher.id,
+        created_by=admin.id,
     )
     db.add(textbook)
     try:
         await db.flush()
         upload_url = await run_storage(storage.create_upload_put, object_key, "application/pdf")
-        await db.commit()
+        await _commit_action(db, admin.id, "textbook_upload_granted", textbook_id)
     except IntegrityError as exc:
         await db.rollback()
         raise APIError(409, "textbook_exists", "This textbook already exists") from exc
@@ -252,13 +277,13 @@ async def create_textbook_upload(payload: TextbookUploadIn, response: Response, 
 
 
 @router.post("/{textbook_id}/complete")
-async def complete_textbook_upload(textbook_id: uuid.UUID, db: DB, teacher: Teacher):
+async def complete_textbook_upload(textbook_id: uuid.UUID, db: DB, admin: SuperAdmin):
     row = (
         await db.execute(
             select(Textbook, Subject, Curriculum)
             .join(Subject, Subject.id == Textbook.subject_id)
             .join(Curriculum, Curriculum.id == Subject.curriculum_id)
-            .where(Textbook.id == textbook_id, Textbook.created_by == teacher.id)
+            .where(Textbook.id == textbook_id)
             .with_for_update(of=Textbook)
         )
     ).one_or_none()
@@ -274,16 +299,12 @@ async def complete_textbook_upload(textbook_id: uuid.UUID, db: DB, teacher: Teac
     except APIError as exc:
         textbook.processing_status = "failed"
         textbook.failure_reason = exc.message
-        await db.commit()
-        try:
-            await run_storage(storage.delete, textbook.object_key)
-        except Exception:
-            pass
+        await _commit_action(db, admin.id, "textbook_upload_verified", textbook.id, outcome="failed")
         raise exc
     textbook.checksum = verified.checksum
     textbook.processing_status = "uploaded"
     textbook.failure_reason = None
-    await db.commit()
+    await _commit_action(db, admin.id, "textbook_upload_verified", textbook.id, outcome="uploaded")
     return {
         "textbook": _out(textbook, subject, curriculum, 0),
         "page_count": verified.page_count,
@@ -311,8 +332,113 @@ def _out(book: Textbook, subject: Subject, curriculum: Curriculum, chunks: int) 
     }
 
 
+@router.patch("/{textbook_id}")
+async def edit_textbook_metadata(
+    textbook_id: uuid.UUID, payload: TextbookMetadataIn, db: DB, admin: SuperAdmin,
+):
+    textbook, subject, curriculum = await _textbook_scope(db, textbook_id, lock=True)
+    title, edition = " ".join(payload.title.split()), " ".join(payload.edition.split())
+    academic_year = " ".join((payload.academic_year or "").split()) or None
+    duplicate = await db.scalar(select(Textbook.id).where(
+        Textbook.id != textbook_id,
+        Textbook.subject_id == subject.id,
+        func.lower(Textbook.title) == title.casefold(),
+        func.lower(Textbook.edition) == edition.casefold(),
+    ).limit(1))
+    if duplicate is not None:
+        raise APIError(409, "textbook_exists", "This textbook title and edition already exist for the selected curriculum")
+    chunks = await db.scalar(
+        select(func.count(SourceChunk.id))
+        .join(SourceDocument, SourceDocument.id == SourceChunk.source_document_id)
+        .where(SourceChunk.textbook_id == textbook_id, SourceDocument.ingestion_status == "ready")
+    ) or 0
+    updates = {"title": title, "edition": edition, "academic_year": academic_year}
+    changed = [field for field, value in updates.items() if getattr(textbook, field) != value]
+    if changed:
+        for field in changed:
+            setattr(textbook, field, updates[field])
+        try:
+            await _commit_action(db, admin.id, "textbook_metadata_updated", textbook_id, fields=changed)
+        except IntegrityError as exc:
+            await db.rollback()
+            raise APIError(409, "textbook_exists", "This textbook already exists") from exc
+    return {"textbook": _out(textbook, subject, curriculum, chunks)}
+
+
+async def _book_chapter(db: DB, textbook_id: uuid.UUID, chapter_id: uuid.UUID, *, lock: bool = False) -> Chapter:
+    statement = select(Chapter).where(Chapter.id == chapter_id, Chapter.textbook_id == textbook_id)
+    if lock:
+        statement = statement.with_for_update()
+    chapter = await db.scalar(statement)
+    if chapter is None:
+        raise APIError(404, "chapter_not_found", "Chapter not found for this textbook")
+    return chapter
+
+
+async def _indexed_topic_ids(db: DB, chapter: Chapter) -> set[uuid.UUID]:
+    return set((await db.scalars(
+        select(SourceChunk.topic_id)
+        .join(SourceDocument, SourceDocument.id == SourceChunk.source_document_id)
+        .where(
+            SourceChunk.topic_id.is_not(None),
+            SourceChunk.textbook_id == chapter.textbook_id,
+            SourceChunk.term_id == chapter.term_id,
+            SourceChunk.chapter_id == chapter.id,
+            SourceDocument.textbook_id == chapter.textbook_id,
+            SourceDocument.term_id == chapter.term_id,
+            SourceDocument.chapter_id == chapter.id,
+            SourceDocument.ingestion_status == "ready",
+        )
+        .distinct()
+    )).all())
+
+
+def _topic_out(topic: Topic, indexed_ids: set[uuid.UUID]) -> dict:
+    return {
+        "id": topic.id, "chapter_id": topic.chapter_id, "section_code": topic.section_code,
+        "title": topic.title, "sequence": topic.sequence, "is_enabled": topic.is_enabled,
+        "content_available": topic.id in indexed_ids,
+    }
+
+
+@router.get("/{textbook_id}/chapters/{chapter_id}/topics")
+async def list_managed_topics(textbook_id: uuid.UUID, chapter_id: uuid.UUID, db: DB):
+    chapter = await _book_chapter(db, textbook_id, chapter_id)
+    indexed_ids = await _indexed_topic_ids(db, chapter)
+    topics = (await db.scalars(
+        select(Topic).where(Topic.chapter_id == chapter.id).order_by(Topic.sequence, Topic.id)
+    )).all()
+    return {"items": [_topic_out(topic, indexed_ids) for topic in topics]}
+
+
+@router.patch("/{textbook_id}/chapters/{chapter_id}/topics/{topic_id}")
+async def configure_topic(
+    textbook_id: uuid.UUID, chapter_id: uuid.UUID, topic_id: uuid.UUID,
+    payload: TopicSettingsIn, db: DB, admin: SuperAdmin,
+):
+    chapter = await _book_chapter(db, textbook_id, chapter_id, lock=True)
+    topic = await db.scalar(select(Topic).where(Topic.id == topic_id, Topic.chapter_id == chapter.id))
+    if topic is None:
+        raise APIError(404, "topic_not_found", "Topic not found for this chapter")
+    indexed_ids = await _indexed_topic_ids(db, chapter)
+    if topic.is_enabled == payload.is_enabled:
+        return {"topic": _topic_out(topic, indexed_ids)}
+    if payload.is_enabled and topic.id not in indexed_ids:
+        raise APIError(409, "topic_source_unavailable", "An enabled topic requires indexed source content")
+    if not payload.is_enabled:
+        for model in (GenerationBatch, Question):
+            if await db.scalar(select(model.id).where(model.topic_id == topic.id).limit(1)):
+                raise APIError(409, "topic_in_use", "This topic is referenced by an existing generation batch or question")
+    topic.is_enabled = payload.is_enabled
+    await _commit_action(
+        db, admin.id, "textbook_topic_configured", textbook_id,
+        chapter_id=str(chapter_id), topic_id=str(topic_id), is_enabled=topic.is_enabled,
+    )
+    return {"topic": _topic_out(topic, indexed_ids)}
+
+
 @router.post("/catalog", status_code=201)
-async def create_textbook_catalog(payload: TextbookCatalogIn, db: DB, teacher: Teacher):
+async def create_textbook_catalog(payload: TextbookCatalogIn, db: DB, admin: SuperAdmin):
     curriculum_code = f"{payload.board}-{payload.state_code + '-' if payload.state_code else ''}{payload.class_level}"
     curriculum = await db.scalar(select(Curriculum).where(Curriculum.code == curriculum_code))
     if curriculum is None:
@@ -355,11 +481,12 @@ async def create_textbook_catalog(payload: TextbookCatalogIn, db: DB, teacher: T
         academic_year=payload.academic_year,
         edition=payload.edition,
         processing_status="pending_upload",
-        created_by=teacher.id,
+        created_by=admin.id,
     )
     db.add(textbook)
     try:
-        await db.commit()
+        await db.flush()
+        await _commit_action(db, admin.id, "textbook_catalog_created", textbook.id)
     except IntegrityError as exc:
         await db.rollback()
         raise APIError(409, "textbook_exists", "This textbook already exists") from exc
@@ -372,7 +499,7 @@ async def create_textbook_term(
     textbook_id: uuid.UUID,
     payload: TermCreateIn,
     db: DB,
-    _: Teacher,
+    admin: SuperAdmin,
 ):
     textbook = await db.get(Textbook, textbook_id)
     if textbook is None:
@@ -393,7 +520,8 @@ async def create_textbook_term(
     )
     db.add(term)
     try:
-        await db.commit()
+        await db.flush()
+        await _commit_action(db, admin.id, "textbook_term_created", textbook_id, term_id=str(term.id))
     except IntegrityError as exc:
         await db.rollback()
         raise APIError(409, "term_exists", "This term already exists") from exc
@@ -405,7 +533,7 @@ async def create_textbook_term(
 async def list_textbook_files(
     textbook_id: uuid.UUID,
     db: DB,
-    _: Teacher,
+    _: SuperAdmin,
     term_id: uuid.UUID | None = None,
 ):
     if await db.get(Textbook, textbook_id) is None:
@@ -423,7 +551,7 @@ async def create_textbook_file_upload(
     payload: TextbookFileUploadIn,
     response: Response,
     db: DB,
-    teacher: Teacher,
+    admin: SuperAdmin,
 ):
     settings = get_settings()
     if payload.byte_size > settings.textbook_max_bytes:
@@ -445,7 +573,7 @@ async def create_textbook_file_upload(
         object_key=object_key,
         byte_size=payload.byte_size,
         status="uploading",
-        created_by=teacher.id,
+        created_by=admin.id,
     )
     db.add(textbook_file)
     await db.flush()
@@ -453,7 +581,7 @@ async def create_textbook_file_upload(
     if textbook.processing_status != "ready":
         textbook.processing_status = "processing"
         textbook.failure_reason = None
-    await db.commit()
+    await _commit_action(db, admin.id, "textbook_file_upload_granted", textbook_id, file_id=str(file_id))
     response.headers["Cache-Control"] = "no-store"
     return {
         "file": _file_out(textbook_file),
@@ -469,10 +597,10 @@ async def complete_textbook_file(
     textbook_id: uuid.UUID,
     file_id: uuid.UUID,
     db: DB,
-    teacher: Teacher,
+    admin: SuperAdmin,
 ):
-    textbook_file = await _owned_file(db, textbook_id, file_id, teacher.id, lock=True)
-    return await _detect_file(db, textbook_file)
+    textbook_file = await _book_file(db, textbook_id, file_id, lock=True)
+    return await _detect_file(db, textbook_file, admin.id)
 
 
 @router.post("/{textbook_id}/files/{file_id}/detect")
@@ -480,12 +608,12 @@ async def retry_textbook_file_detection(
     textbook_id: uuid.UUID,
     file_id: uuid.UUID,
     db: DB,
-    teacher: Teacher,
+    admin: SuperAdmin,
 ):
-    textbook_file = await _owned_file(db, textbook_id, file_id, teacher.id, lock=True)
+    textbook_file = await _book_file(db, textbook_id, file_id, lock=True)
     if textbook_file.status == "ready":
-        return await _replace_unused_file_index(db, textbook_file)
-    return await _detect_file(db, textbook_file)
+        return await _replace_unused_file_index(db, textbook_file, admin.id)
+    return await _detect_file(db, textbook_file, admin.id)
 
 
 @router.post("/{textbook_id}/files/{file_id}/finalize")
@@ -494,9 +622,11 @@ async def finalize_textbook_file(
     file_id: uuid.UUID,
     payload: FinalizeTextbookFileIn,
     db: DB,
-    teacher: Teacher,
+    admin: SuperAdmin,
 ):
-    textbook_file = await _owned_file(db, textbook_id, file_id, teacher.id, lock=True)
+    textbook_file = await _book_file(db, textbook_id, file_id, lock=True)
+    actor_id = admin.id
+    audit_metadata = {"file_id": str(file_id)}
     approved = [
         item.model_dump()
         for item in sorted(payload.chapters, key=lambda value: (value.page_start, value.code))
@@ -518,19 +648,19 @@ async def finalize_textbook_file(
     except APIError as exc:
         textbook_file.status = "failed"
         textbook_file.failure_reason = exc.message
-        await db.commit()
+        await _commit_action(db, actor_id, "textbook_file_finalized", textbook_id, outcome="failed", **audit_metadata)
         raise
     if verified.checksum != textbook_file.checksum:
         textbook_file.status = "failed"
         textbook_file.failure_reason = "Uploaded PDF changed after chapter detection"
-        await db.commit()
+        await _commit_action(db, actor_id, "textbook_file_finalized", textbook_id, outcome="failed", **audit_metadata)
         raise APIError(409, "textbook_file_changed", "Uploaded PDF changed after chapter detection")
     try:
         pages = extract_pdf_pages(verified.data)
     except ValueError as exc:
         textbook_file.status = "failed"
         textbook_file.failure_reason = str(exc)
-        await db.commit()
+        await _commit_action(db, actor_id, "textbook_file_finalized", textbook_id, outcome="failed", **audit_metadata)
         raise APIError(422, "textbook_extraction_failed", str(exc)) from exc
 
     existing_by_code = {
@@ -541,7 +671,7 @@ async def finalize_textbook_file(
                     Chapter.textbook_id == textbook.id,
                     Chapter.term_id == term.id,
                     Chapter.code.in_([item.code for item in payload.chapters]),
-                )
+                ).order_by(Chapter.id).with_for_update()
             )
         ).all()
     }
@@ -565,6 +695,7 @@ async def finalize_textbook_file(
                 f"Chapter {item.code} already exists for this textbook and term from {source_name}. Re-detect or correct this file's chapter number before approving.",
                 {"chapter_id": str(existing.id), "source_file": source_row[1] if source_row else None},
             )
+    await _assert_chapters_unused(db, [chapter.id for chapter in existing_by_code.values()])
 
     textbook_file.status = "indexing"
     textbook_file.failure_reason = None
@@ -596,11 +727,11 @@ async def finalize_textbook_file(
         page_chunks = build_page_chunks(pages, item.page_start, item.page_end)
         if not page_chunks:
             await db.rollback()
-            failed = await db.get(TextbookFile, file_id)
-            if failed is not None:
+            failed = await db.get(TextbookFile, file_id, with_for_update=True)
+            if failed is not None and failed.status != "ready":
                 failed.status = "failed"
                 failed.failure_reason = f"Chapter {item.code} contains no extractable text"
-                await db.commit()
+                await _commit_action(db, actor_id, "textbook_file_finalized", textbook_id, outcome="failed", **audit_metadata)
             raise APIError(422, "chapter_content_empty", f"Chapter {item.code} contains no extractable text")
         source_document = await db.scalar(
             select(SourceDocument).where(
@@ -670,7 +801,7 @@ async def finalize_textbook_file(
     textbook.processing_status = "ready"
     textbook.failure_reason = None
     try:
-        await db.commit()
+        await _commit_action(db, actor_id, "textbook_file_finalized", textbook_id, outcome="ready", chapter_count=len(approved), **audit_metadata)
     except IntegrityError as exc:
         await db.rollback()
         constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
@@ -680,11 +811,11 @@ async def finalize_textbook_file(
             type(exc.orig).__name__,
             constraint or "unknown",
         )
-        failed = await db.get(TextbookFile, file_id)
+        failed = await db.get(TextbookFile, file_id, with_for_update=True)
         if failed is not None and failed.status != "ready":
             failed.status = "failed"
             failed.failure_reason = _index_conflict_message(constraint)
-            await db.commit()
+            await _commit_action(db, actor_id, "textbook_file_finalized", textbook_id, outcome="failed", **audit_metadata)
         raise APIError(
             409,
             "textbook_index_conflict",
@@ -700,36 +831,39 @@ async def delete_textbook_file(
     textbook_id: uuid.UUID,
     file_id: uuid.UUID,
     db: DB,
-    teacher: Teacher,
+    admin: SuperAdmin,
 ):
-    textbook_file = await _owned_file(db, textbook_id, file_id, teacher.id, lock=True)
+    textbook_file = await _book_file(db, textbook_id, file_id, lock=True)
     if textbook_file.status == "ready":
         raise APIError(409, "textbook_file_finalized", "Finalized textbook files cannot be deleted")
+    if await db.scalar(select(SourceDocument.id).where(SourceDocument.textbook_file_id == file_id).limit(1)):
+        raise APIError(409, "textbook_file_index_in_use", "This PDF still has an indexed source")
     object_key = textbook_file.object_key
     await db.delete(textbook_file)
-    await db.commit()
+    await _commit_action(db, admin.id, "textbook_file_deleted", textbook_id, file_id=str(file_id))
     try:
         await run_storage(storage.delete, object_key)
     except Exception:
-        pass
+        logger.warning("Textbook storage cleanup failed for file_id=%s", file_id)
     return Response(status_code=204)
 
 
-async def _textbook_scope(db: DB, textbook_id: uuid.UUID) -> tuple[Textbook, Subject, Curriculum]:
-    row = (
-        await db.execute(
-            select(Textbook, Subject, Curriculum)
-            .join(Subject, Subject.id == Textbook.subject_id)
-            .join(Curriculum, Curriculum.id == Subject.curriculum_id)
-            .where(Textbook.id == textbook_id)
-        )
-    ).one_or_none()
+async def _textbook_scope(db: DB, textbook_id: uuid.UUID, *, lock: bool = False) -> tuple[Textbook, Subject, Curriculum]:
+    statement = (
+        select(Textbook, Subject, Curriculum)
+        .join(Subject, Subject.id == Textbook.subject_id)
+        .join(Curriculum, Curriculum.id == Subject.curriculum_id)
+        .where(Textbook.id == textbook_id)
+    )
+    if lock:
+        statement = statement.with_for_update(of=Textbook)
+    row = (await db.execute(statement)).one_or_none()
     if row is None:
         raise APIError(404, "textbook_not_found", "Textbook not found")
     return row[0], row[1], row[2]
 
 
-async def _owned_file(
+async def _book_file(
     db: DB,
     textbook_id: uuid.UUID,
     file_id: uuid.UUID,
@@ -749,15 +883,18 @@ async def _owned_file(
     return textbook_file
 
 
-async def _detect_file(db: DB, textbook_file: TextbookFile) -> dict:
+async def _detect_file(db: DB, textbook_file: TextbookFile, actor_id: uuid.UUID) -> dict:
     if textbook_file.status == "ready":
         return {"file": _file_out(textbook_file)}
+    file_id = textbook_file.id
+    textbook_id = textbook_file.textbook_id
+    audit_metadata = {"file_id": str(file_id)}
     try:
         verified = await run_storage(storage.verify_uploaded_pdf, textbook_file.object_key)
     except APIError as exc:
         textbook_file.status = "failed"
         textbook_file.failure_reason = exc.message
-        await db.commit()
+        await _commit_action(db, actor_id, "textbook_file_detected", textbook_id, outcome="failed", **audit_metadata)
         raise
     duplicate = await db.scalar(
         select(TextbookFile.id).where(
@@ -770,7 +907,7 @@ async def _detect_file(db: DB, textbook_file: TextbookFile) -> dict:
     if duplicate is not None:
         textbook_file.status = "failed"
         textbook_file.failure_reason = "This PDF has already been uploaded for the selected textbook and term"
-        await db.commit()
+        await _commit_action(db, actor_id, "textbook_file_detected", textbook_id, outcome="failed", **audit_metadata)
         raise APIError(409, "duplicate_textbook_file", textbook_file.failure_reason)
     try:
         pages = extract_pdf_pages(verified.data)
@@ -780,7 +917,7 @@ async def _detect_file(db: DB, textbook_file: TextbookFile) -> dict:
         textbook_file.page_count = verified.page_count
         textbook_file.status = "failed"
         textbook_file.failure_reason = str(exc)
-        await db.commit()
+        await _commit_action(db, actor_id, "textbook_file_detected", textbook_id, outcome="failed", **audit_metadata)
         raise APIError(422, "textbook_detection_failed", str(exc)) from exc
     textbook_file.checksum = verified.checksum
     textbook_file.byte_size = verified.byte_size
@@ -798,21 +935,33 @@ async def _detect_file(db: DB, textbook_file: TextbookFile) -> dict:
     textbook_file.status = "review_required"
     textbook_file.failure_reason = None if detected else "No chapter heading was confidently detected; add the chapter details manually"
     try:
-        await db.commit()
+        await _commit_action(db, actor_id, "textbook_file_detected", textbook_id, outcome="review_required", **audit_metadata)
     except IntegrityError as exc:
         await db.rollback()
-        failed = await db.get(TextbookFile, textbook_file.id)
-        if failed is not None:
+        failed = await db.get(TextbookFile, file_id, with_for_update=True)
+        if failed is not None and failed.status != "ready":
             failed.checksum = None
             failed.status = "failed"
             failed.failure_reason = "This PDF has already been uploaded for the selected textbook and term"
-            await db.commit()
+            await _commit_action(db, actor_id, "textbook_file_detected", textbook_id, outcome="failed", **audit_metadata)
         raise APIError(409, "duplicate_textbook_file", "This PDF has already been uploaded for the selected textbook and term") from exc
     await db.refresh(textbook_file)
     return {"file": _file_out(textbook_file)}
 
 
-async def _replace_unused_file_index(db: DB, textbook_file: TextbookFile) -> dict:
+async def _assert_chapters_unused(db: DB, chapter_ids: list[uuid.UUID]) -> None:
+    if not chapter_ids:
+        return
+    for model in (GenerationBatch, Question, Topic):
+        if await db.scalar(select(model.id).where(model.chapter_id.in_(chapter_ids)).limit(1)):
+            raise APIError(
+                409,
+                "textbook_file_index_in_use",
+                "This file's chapters are referenced by generation, questions, or configured topics.",
+            )
+
+
+async def _replace_unused_file_index(db: DB, textbook_file: TextbookFile, actor_id: uuid.UUID) -> dict:
     """Re-detect a finalized file only when its chapter index has no consumers."""
     try:
         verified = await run_storage(storage.verify_uploaded_pdf, textbook_file.object_key)
@@ -822,6 +971,8 @@ async def _replace_unused_file_index(db: DB, textbook_file: TextbookFile) -> dic
         raise
     except ValueError as exc:
         raise APIError(422, "textbook_detection_failed", str(exc)) from exc
+    if textbook_file.checksum is not None and verified.checksum != textbook_file.checksum:
+        raise APIError(409, "textbook_file_changed", "The finalized PDF has changed. Its existing index was left unchanged.")
     if not detected:
         raise APIError(
             422,
@@ -834,23 +985,12 @@ async def _replace_unused_file_index(db: DB, textbook_file: TextbookFile) -> dic
             select(SourceDocument).where(SourceDocument.textbook_file_id == textbook_file.id)
         )
     ).all()
-    chapter_ids = {document.chapter_id for document in documents}
+    chapter_ids = sorted({document.chapter_id for document in documents})
     if chapter_ids:
-        used_batch = await db.scalar(
-            select(GenerationBatch.id).where(GenerationBatch.chapter_id.in_(chapter_ids)).limit(1)
+        await db.scalars(
+            select(Chapter.id).where(Chapter.id.in_(chapter_ids)).order_by(Chapter.id).with_for_update()
         )
-        used_question = await db.scalar(
-            select(Question.id).where(Question.chapter_id.in_(chapter_ids)).limit(1)
-        )
-        configured_topic = await db.scalar(
-            select(Topic.id).where(Topic.chapter_id.in_(chapter_ids)).limit(1)
-        )
-        if used_batch is not None or used_question is not None or configured_topic is not None:
-            raise APIError(
-                409,
-                "textbook_file_index_in_use",
-                "This file's chapters have already been used or configured and cannot be replaced automatically. Existing academic records were left unchanged.",
-            )
+        await _assert_chapters_unused(db, chapter_ids)
 
     await db.execute(delete(SourceDocument).where(SourceDocument.textbook_file_id == textbook_file.id))
     await db.flush()
@@ -892,7 +1032,9 @@ async def _replace_unused_file_index(db: DB, textbook_file: TextbookFile) -> dic
         if textbook is not None:
             textbook.processing_status = "processing"
             textbook.failure_reason = None
-    await db.commit()
+    await _commit_action(
+        db, actor_id, "textbook_file_index_reset", textbook_file.textbook_id, file_id=str(textbook_file.id)
+    )
     await db.refresh(textbook_file)
     return {"file": _file_out(textbook_file), "replaced_index": True}
 

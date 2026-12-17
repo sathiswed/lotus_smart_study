@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from .contracts import GeneratedQuestionBatch, ProviderRequest
 from .prompts import SYSTEM_PROMPT, build_user_prompt, output_json_schema
 from .settings import GenerationSettings
+from .usage import capture_usage
 
 
 class ProviderError(RuntimeError):
@@ -88,6 +89,7 @@ class OpenAIProvider(LLMProvider):
                 )
             response.raise_for_status()
             payload = response.json()
+            capture_usage(payload)
             output_text = self._extract_output_text(payload)
             return GeneratedQuestionBatch.model_validate_json(output_text)
         except ProviderError as exc:

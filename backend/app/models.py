@@ -3,7 +3,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, func, text
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
@@ -18,6 +18,37 @@ class TimestampMixin:
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
+class AIUsageAttempt(Base):
+    __tablename__ = "ai_usage_attempts"
+    __table_args__ = (
+        UniqueConstraint("operation_id", "attempt_number", name="uq_ai_usage_operation_attempt"),
+        CheckConstraint("status IN ('pending', 'succeeded', 'failed')", name="ck_ai_usage_status"),
+        CheckConstraint("kind IN ('batch', 'regeneration')", name="ck_ai_usage_kind"),
+        CheckConstraint("attempt_number > 0", name="ck_ai_usage_attempt_positive"),
+        CheckConstraint("input_tokens >= 0 AND output_tokens >= 0 AND total_tokens >= 0 AND cached_input_tokens >= 0 AND duration_ms >= 0 AND estimated_cost_usd >= 0", name="ck_ai_usage_nonnegative"),
+        Index("ix_ai_usage_started", "started_at"),
+        Index("ix_ai_usage_teacher_started", "teacher_id", "started_at"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    operation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    attempt_number: Mapped[int] = mapped_column(Integer)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    batch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("generation_batches.id"))
+    kind: Mapped[str] = mapped_column(String(20))
+    provider: Mapped[str] = mapped_column(String(80))
+    model: Mapped[str] = mapped_column(String(120))
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    total_tokens: Mapped[int | None] = mapped_column(Integer)
+    cached_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    estimated_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
+    pricing: Mapped[dict | None] = mapped_column(JSONB)
+    failure_type: Mapped[str | None] = mapped_column(String(80))
+
+
 class User(TimestampMixin, Base):
     __tablename__ = "users"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -27,6 +58,50 @@ class User(TimestampMixin, Base):
     role: Mapped[Role] = mapped_column(Enum(Role, name="role"), index=True)
     status: Mapped[UserStatus] = mapped_column(Enum(UserStatus, name="user_status"), default=UserStatus.ACTIVE, index=True)
     must_change_password: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+
+
+class TeacherProfile(TimestampMixin, Base):
+    __tablename__ = "teacher_profiles"
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    mobile: Mapped[str | None] = mapped_column(String(32))
+    teacher_type: Mapped[str | None] = mapped_column(String(80))
+    school_name: Mapped[str | None] = mapped_column(String(255))
+    location: Mapped[str | None] = mapped_column(String(255))
+    classes_handled: Mapped[list[int] | None] = mapped_column(ARRAY(Integer))
+    subjects_handled: Mapped[list[str] | None] = mapped_column(ARRAY(String(160)))
+
+
+class TeacherStudent(Base):
+    __tablename__ = "teacher_students"
+    __table_args__ = (
+        UniqueConstraint("student_id", name="uq_teacher_students_student_id"),
+        CheckConstraint("teacher_id <> student_id", name="ck_teacher_students_distinct_users"),
+        CheckConstraint("status IN ('pending', 'active', 'inactive')", name="ck_teacher_students_status"),
+        Index("ix_teacher_students_teacher_status", "teacher_id", "status"),
+    )
+    teacher_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    student_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), server_default=text("'pending'"))
+    linked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    provenance: Mapped[str] = mapped_column(String(64))
+
+
+class AdminAuditEvent(Base):
+    __tablename__ = "admin_audit_events"
+    __table_args__ = (
+        CheckConstraint("jsonb_typeof(metadata) = 'object'", name="ck_admin_audit_events_metadata_object"),
+        Index("ix_admin_audit_events_actor_created", "actor_id", "created_at"),
+        Index("ix_admin_audit_events_target_created", "target_id", "created_at"),
+        Index("ix_admin_audit_events_created_at", "created_at"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    actor_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    action: Mapped[str] = mapped_column(String(80))
+    target_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    reason: Mapped[str | None] = mapped_column(Text)
+    # DeclarativeBase reserves the Python attribute name "metadata".
+    event_metadata: Mapped[dict] = mapped_column("metadata", JSONB, server_default=text("'{}'::jsonb"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Session(Base):

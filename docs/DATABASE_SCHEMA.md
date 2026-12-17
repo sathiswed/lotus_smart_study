@@ -5,7 +5,19 @@ Status: Multi-curriculum implementation approved. Migrations are owner-run.
 ## Identity and curriculum
 
 - `users`: UUID identity, normalized unique login identifier, password hash,
-  teacher/student role, active status, password-change flag, timestamps.
+  teacher/student/Super Admin role, active status, password-change flag,
+  timestamps. The Super Admin role is reserved in the schema.
+- `teacher_profiles`: user PK/FK and timestamps. Mobile, teacher type, school
+  name, location, integer class array and subject-name array are nullable.
+- `teacher_students`: composite teacher/student PK and user FKs, relationship
+  status (`pending`, `active`, `inactive`), link timestamp and provenance.
+  A unique constraint on `student_id` allows at most one roster row per student.
+  Only an active link authorizes teacher access. The teacher/status index
+  supports roster queries and the unique index supports reverse lookups.
+- `admin_audit_events`: actor user FK, action, optional target user FK, optional
+  reason, JSONB metadata object and creation timestamp. The future writer must
+  allowlist metadata and keep credentials, tokens and other secrets out of both
+  metadata and reason.
 - `sessions` and `login_throttles`: revocable hashed sessions and shared
   HMAC-keyed login throttling. No plaintext session token or throttle login is
   stored.
@@ -71,6 +83,30 @@ Status: Multi-curriculum implementation approved. Migrations are owner-run.
   questions, tests, attempts, and results are not rewritten.
 - `0007_student_school_fields.py`: nullable school name and location fields;
   existing profiles and all academic records remain unchanged.
+- `0008_multi_teacher_foundation.py`: extends the existing PostgreSQL role enum
+  and adds teacher profiles, roster links and audit events. Backfills profiles
+  and roster evidence using conflict-safe inserts.
+- `0009_single_teacher_ownership.py`: stops if any student has multiple
+  roster rows, then enforces uniqueness across all relationship statuses.
 
-Migrations `0005`, `0006`, and `0007` are forward-only. They do not create dummy curricula or alter
+Migrations `0005` through `0009` are forward-only. They do not create dummy curricula or alter
 passwords, attempts, answers, marks, results, or existing primary keys.
+
+## LSS-15 provider usage ledger
+
+Migration `0010_ai_usage_attempts.py` follows `0009_single_teacher_ownership`.
+It adds only `ai_usage_attempts`; no historical backfill or academic updates.
+
+- UUID `id` PK; `operation_id` plus positive `attempt_number` uniquely identifies
+  an attempt within one generation or regeneration operation.
+- `teacher_id` FK to users, `batch_id` FK to generation_batches; existing data
+  and storage references remain unchanged.
+- `kind` is batch/regeneration; provider/model strings; status is pending,
+  succeeded or failed; started_at is a timezone-aware server timestamp.
+- Nullable duration_ms, input_tokens, output_tokens, total_tokens,
+  cached_input_tokens, estimated_cost_usd (Numeric 18,8), pricing JSONB and
+  failure_type. Nonnegative constraints allow absent measurements.
+- Indexes on started_at and (teacher_id, started_at) support reporting scopes.
+- Pricing snapshots retain the configured rates used at capture time. No
+  prompts, generated content, student answers, API keys or session secrets are
+  stored. Existing Question rows remain the source of generated-question counts.
