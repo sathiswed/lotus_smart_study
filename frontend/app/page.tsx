@@ -12,16 +12,29 @@ import { Notice } from "@/components/Ui";
 export default function LoginPage() {
   const [loginIdentifier,setLoginIdentifier]=useState(""); const [password,setPassword]=useState(""); const [error,setError]=useState(""); const [busy,setBusy]=useState(false);
   const {user,refresh,loading}=useAuth(); const router=useRouter();
-  const [registrationEnabled, setRegistrationEnabled] = useState(false);
+  const [registrationEnabled, setRegistrationEnabled] = useState<boolean | null>(null);
+  const [registrationError, setRegistrationError] = useState("");
+  const [registrationLoading, setRegistrationLoading] = useState(true);
+  const [registrationRetry, setRegistrationRetry] = useState(0);
   const [registered, setRegistered] = useState(false);
   useEffect(() => {
     const request = new AbortController();
+    setRegistrationLoading(true);
+    setRegistrationError("");
+    setRegistrationEnabled(null);
     setRegistered(new URLSearchParams(window.location.search).get("registered") === "1");
     api<{ enabled: boolean }>("/auth/register/teacher", { signal: request.signal })
-      .then(result => { if (!request.signal.aborted) setRegistrationEnabled(result.enabled); })
-      .catch(() => undefined);
+      .then(result => {
+        if (request.signal.aborted) return;
+        if (typeof result?.enabled !== "boolean") throw new Error("Invalid registration availability response");
+        setRegistrationEnabled(result.enabled);
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setRegistrationError("Unable to check teacher registration availability. Please retry. You can still try signing in.");
+      })
+      .finally(() => { if (!request.signal.aborted) setRegistrationLoading(false); });
     return () => request.abort();
-  }, []);
+  }, [registrationRetry]);
   useEffect(()=>{ if(!loading && user) router.replace(authenticatedLanding(user)); },[user,loading,router]);
   async function submit(event:FormEvent){ event.preventDefault(); setBusy(true); setError(""); try { const result=await api<{user:User}>("/auth/login",{method:"POST",body:JSON.stringify({login_identifier:loginIdentifier,password})}); await refresh(); router.replace(authenticatedLanding(result.user)); } catch(error){ setError(error instanceof Error?error.message:"Unable to sign in"); } finally {setBusy(false);} }
   return (
@@ -42,6 +55,12 @@ export default function LoginPage() {
             <button disabled={busy}>{busy ? "Signing in..." : "Sign in securely"}</button>
           </form>
           {registrationEnabled && <Link className="button secondary teacher-register-link" href="/register/teacher">Register as Teacher</Link>}
+          {registrationLoading && <p className="muted" role="status">Checking teacher registration availability...</p>}
+          {!registrationLoading && registrationEnabled === false && <Notice>New teacher registration is currently closed.</Notice>}
+          {registrationError && <>
+            <Notice kind="error">{registrationError}</Notice>
+            <button type="button" className="secondary teacher-register-link" disabled={registrationLoading} onClick={() => { setRegistrationLoading(true); setRegistrationRetry(value => value + 1); }}>Retry registration availability</button>
+          </>}
           <p className="login-footnote">Teacher-controlled assessments | Secure student access</p>
         </div>
       </section>
