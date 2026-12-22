@@ -8,7 +8,7 @@ import { api } from "@/lib/api";
 import type { ChangePasswordInput, User } from "@/lib/types";
 
 function passwordError(password: string) {
-  if (password.length < 10 || password.length > 256) return "Use between 10 and 256 characters.";
+  if (password.length < 7 || password.length > 256) return "Use between 7 and 256 characters.";
   if (/\s/.test(password)) return "Do not include spaces or other whitespace.";
   if (!/[a-z]/.test(password)) return "Include at least one lowercase letter.";
   if (!/[A-Z]/.test(password)) return "Include at least one uppercase letter.";
@@ -51,9 +51,9 @@ export default function ChangePasswordPage() {
       {error && <Notice kind="error">{error}</Notice>}{success && <Notice kind="success">{success}</Notice>}
       <form className="stack" onSubmit={submit}>
         <label>Current password<input type="password" autoComplete="current-password" required maxLength={256} value={currentPassword} onChange={event => setCurrentPassword(event.target.value)} /></label>
-        <label>New password<input type="password" autoComplete="new-password" required minLength={10} maxLength={256} value={newPassword} onChange={event => setNewPassword(event.target.value)} /></label>
-        <label>Confirm new password<input type="password" autoComplete="new-password" required minLength={10} maxLength={256} value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} /></label>
-        <div><strong>Password requirements</strong><ul className="password-rules"><li>10 to 256 characters with no whitespace</li><li>At least one lowercase letter, uppercase letter, number and symbol</li><li>Different from your current password</li></ul></div>
+        <label>New password<input type="password" autoComplete="new-password" required minLength={7} maxLength={256} value={newPassword} onChange={event => setNewPassword(event.target.value)} /></label>
+        <label>Confirm new password<input type="password" autoComplete="new-password" required minLength={7} maxLength={256} value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} /></label>
+        <div><strong>Password requirements</strong><ul className="password-rules"><li>7 to 256 characters with no whitespace</li><li>At least one lowercase letter, uppercase letter, number and symbol</li><li>Different from your current password</li></ul></div>
         <button disabled={busy}>{busy ? "Changing password..." : "Change password"}</button>
       </form>
     </section>

@@ -76,10 +76,10 @@ export default function TeacherRegistrationPage() {
       return setError("Choose how you teach and enter your institution name if required.");
     }
     if (!classes.length || !subjects.length) return setError("Select at least one class and one subject.");
-    if (password.length < 12 || password.length > 256 || /\s/.test(password) ||
+    if (password.length < 7 || password.length > 256 || /\s/.test(password) ||
         !/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/[0-9]/.test(password) ||
         !/[^A-Za-z0-9\s]/.test(password)) {
-      return setError("Use 12 to 256 characters with uppercase and lowercase letters, a number, and a symbol. Omit spaces.");
+      return setError("Use 7 to 256 characters with uppercase and lowercase letters, a number, and a symbol. Omit spaces.");
     }
     if (password !== confirmation) return setError("Passwords do not match.");
 
@@ -172,10 +172,10 @@ export default function TeacherRegistrationPage() {
                   </fieldset>
                   <fieldset disabled={busy} className="stack">
                     <legend>Account credentials</legend>
-                    <p className="muted registration-password-rule" id="registration-password-rule">Use 12 to 256 characters with uppercase and lowercase letters, a number, and a symbol. Omit spaces.</p>
+                    <p className="muted registration-password-rule" id="registration-password-rule">Use 7 to 256 characters with uppercase and lowercase letters, a number, and a symbol. Omit spaces.</p>
                     <div className="registration-fields">
-                      <label>Password<input id="teacher-registration-password" name="password" type={showPasswords ? "text" : "password"} autoComplete="new-password" required minLength={12} maxLength={256} aria-describedby="registration-password-rule" /></label>
-                      <label>Confirm password<input id="teacher-registration-confirmation" name="password_confirmation" type={showPasswords ? "text" : "password"} autoComplete="new-password" required minLength={12} maxLength={256} /></label>
+                      <label>Password<input id="teacher-registration-password" name="password" type={showPasswords ? "text" : "password"} autoComplete="new-password" required minLength={7} maxLength={256} aria-describedby="registration-password-rule" /></label>
+                      <label>Confirm password<input id="teacher-registration-confirmation" name="password_confirmation" type={showPasswords ? "text" : "password"} autoComplete="new-password" required minLength={7} maxLength={256} /></label>
                     </div>
                     <button className="secondary registration-password-toggle" type="button" onClick={() => setShowPasswords(value => !value)} aria-controls="teacher-registration-password teacher-registration-confirmation">
                       {showPasswords ? "Hide passwords" : "Show passwords"}

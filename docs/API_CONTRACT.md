@@ -36,7 +36,7 @@ Base path: `/api/v1`
   `{full_name, email, mobile, teacher_type, institution_name?, location, classes_handled, subjects_handled, password, password_confirmation}`.
   Teacher types are `school_teacher`, `tuition_teacher`, and
   `independent_tutor`. Institution is required for the first two types.
-  Passwords require 12–256 characters with uppercase and lowercase letters,
+  Passwords require 7–256 characters with uppercase and lowercase letters,
   a digit, and a symbol, with no whitespace. A successful request creates an
   active teacher and profile and returns `201 {message}`. The existing login
   endpoint issues the session afterward. Closed registration returns 403,
@@ -52,7 +52,7 @@ Base path: `/api/v1`
   `{current_password, new_password, confirm_password}` for an authenticated
   student, revokes all of that student's active sessions, creates one fresh
   session for the caller, and clears `must_change_password`. Permanent
-  passwords are 10-256 characters with no whitespace and at least one
+  passwords are 7-256 characters with no whitespace and at least one
   lowercase letter, uppercase letter, number, and symbol.
 
 Students whose `must_change_password` value is true may call only the basic

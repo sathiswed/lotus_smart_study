@@ -28,8 +28,8 @@ class LoginIn(BaseModel):
 
 class ChangePasswordIn(BaseModel):
     current_password: str = Field(min_length=1, max_length=256)
-    new_password: str = Field(min_length=10, max_length=256)
-    confirm_password: str = Field(min_length=10, max_length=256)
+    new_password: str = Field(min_length=7, max_length=256)
+    confirm_password: str = Field(min_length=7, max_length=256)
 
     @field_validator("new_password")
     @classmethod

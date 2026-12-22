@@ -562,3 +562,12 @@ Shared contracts are approved and Stages 1-10 may proceed for Class 8. Verified 
   Static review addressed telemetry-cost error isolation and bounded trends.
   Builds, tests and migrations were not run. Owner runtime verification remains
   pending as described in MANUAL_SETUP.md.
+
+### 2026-12-22 - LSS-17 password minimum
+
+- Teacher registration and student first-login/voluntary/post-reset password
+  changes now require 7–256 characters consistently in backend and frontend.
+  Existing complexity rules, login acceptance, stored hashes, session revocation,
+  random 16-character temporary passwords and Super Admin minimum remain unchanged.
+- Updated API instructions. No migrations, builds or tests run; manual
+  verification of 6-character rejection and compliant 7-character acceptance remains pending.

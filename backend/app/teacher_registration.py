@@ -36,8 +36,8 @@ class TeacherRegistrationIn(BaseModel):
     location: str = Field(min_length=1, max_length=255)
     classes_handled: list[StrictInt] = Field(min_length=1, max_length=5)
     subjects_handled: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(min_length=1, max_length=100)
-    password: str = Field(min_length=12, max_length=256, repr=False)
-    password_confirmation: str = Field(min_length=12, max_length=256, repr=False)
+    password: str = Field(min_length=7, max_length=256, repr=False)
+    password_confirmation: str = Field(min_length=7, max_length=256, repr=False)
 
 
 async def registration_subjects(db: DB) -> list[str]:
@@ -138,7 +138,7 @@ async def register_teacher(payload: TeacherRegistrationIn, db: DB, response: Res
         or not all(re.search(pattern, password) for pattern in (r"[a-z]", r"[A-Z]", r"[0-9]", r"[^A-Za-z0-9\s]"))
         or not password.isprintable()
     ):
-        raise APIError(422, "weak_password", "Use 12–256 characters with uppercase and lowercase letters, a number, a symbol, and no spaces.")
+        raise APIError(422, "weak_password", "Use 7–256 characters with uppercase and lowercase letters, a number, a symbol, and no spaces.")
 
     try:
         subjects = {title.casefold(): title for title in await registration_subjects(db)}

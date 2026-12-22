@@ -144,3 +144,9 @@ Defaults are environment-configurable and documented in `.env.example`:
 - Text autosave debounce: 750 ms.
 
 These defaults do not alter academic rules and can be changed without schema changes.
+
+LSS-17: user-chosen teacher registration and student replacement passwords use
+a 7-character minimum and the existing 256-character maximum and complexity
+rules. Super Admin provisioning retains its 16-character minimum. Temporary
+student passwords remain securely generated at 16 characters. Existing hashes
+and login/current-password length acceptance are preserved.
